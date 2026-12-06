@@ -1,14 +1,24 @@
 <script lang="ts">
+	function appBasePath(): string {
+		if (typeof window === 'undefined') return '/ui';
+		const pathname = window.location.pathname;
+		const idx = pathname.indexOf('/query');
+		return idx >= 0 ? pathname.slice(0, idx) : '/ui';
+	}
 	import ChartNoAxesColumnIcon from '@lucide/svelte/icons/chart-no-axes-column';
 	import ChevronDownIcon from '@lucide/svelte/icons/chevron-down';
 	import Columns3Icon from '@lucide/svelte/icons/columns-3';
+	import CopyIcon from '@lucide/svelte/icons/copy';
 	import DatabaseIcon from '@lucide/svelte/icons/database';
 	import DownloadIcon from '@lucide/svelte/icons/download';
+	import ExternalLinkIcon from '@lucide/svelte/icons/external-link';
 	import InboxIcon from '@lucide/svelte/icons/inbox';
 	import PlusIcon from '@lucide/svelte/icons/plus';
 	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
 	import RotateCcwIcon from '@lucide/svelte/icons/rotate-ccw';
+	import LinkIcon from '@lucide/svelte/icons/link';
 	import SearchIcon from '@lucide/svelte/icons/search';
+	import SparklesIcon from '@lucide/svelte/icons/sparkles';
 	import XIcon from '@lucide/svelte/icons/x';
 	import { onMount } from 'svelte';
 	import PageHeader from '$lib/components/PageHeader.svelte';
@@ -48,12 +58,46 @@
 		field: string;
 		direction: SortDirection;
 	}
+	interface QueryPreset {
+		label: string;
+		sql: string;
+		mode: 'builder' | 'code';
+	}
+
+	const PRESETS: QueryPreset[] = [
+		{
+			label: 'Recent errors',
+			mode: 'code',
+			sql: 'SELECT id, started_at, model, status, error, duration_ms\nFROM requests\nWHERE status >= 400 OR error IS NOT NULL\nORDER BY started_at DESC\nLIMIT 50;'
+		},
+		{
+			label: 'Slow requests (>2s)',
+			mode: 'builder',
+			sql: 'SELECT id, started_at, model, status, ttft_ms, duration_ms, input_tokens, output_tokens\nFROM requests\nWHERE duration_ms >= 2000\nORDER BY duration_ms DESC\nLIMIT 50;'
+		},
+		{
+			label: 'Errors by model',
+			mode: 'code',
+			sql: 'SELECT model, COUNT(*) AS errors, AVG(duration_ms) AS avg_ms\nFROM requests\nWHERE status >= 400 OR error IS NOT NULL\nGROUP BY model\nORDER BY errors DESC\nLIMIT 25;'
+		},
+		{
+			label: 'Model latency & tokens',
+			mode: 'code',
+			sql: 'SELECT model, COUNT(*) AS requests, P95(duration_ms) AS p95_ms, SUM(input_tokens) AS in_tok, SUM(output_tokens) AS out_tok\nFROM requests\nGROUP BY model\nORDER BY requests DESC\nLIMIT 25;'
+		},
+		{
+			label: 'Active sessions',
+			mode: 'builder',
+			sql: 'SELECT id, session_key, user_name, first_seen, last_seen\nFROM sessions\nORDER BY last_seen DESC\nLIMIT 50;'
+		}
+	];
 
 	let rowSeq = 0;
 	const nextId = () => ++rowSeq;
 	const operatorLabels: Record<QueryOp, string> = {
 		eq: 'equals', ne: 'does not equal', contains: 'contains',
 		gt: 'greater than', gte: 'at least', lt: 'less than', lte: 'at most',
+		in: 'in list', not_in: 'not in list',
 		is_null: 'is missing', is_not_null: 'exists'
 	};
 
@@ -71,10 +115,12 @@
 	let builderAtCodeError = '';
 	let codeAtEntry = '';
 	let modeNotice = $state<string | null>(null);
+	let initializedFromUrl = false;
 
 	let running = $state(false);
 	let result = $state<StructuredQueryResult | undefined>();
 	let runError = $state<string | null>(null);
+	let inspectedCell = $state<{ col: string; value: unknown } | null>(null);
 
 	const currentDataset = $derived<DatasetSpec | undefined>(
 		schema.data?.datasets.find((d) => d.name === dataset)
@@ -116,8 +162,74 @@
 			const preferred =
 				data.datasets.find((d) => d.name === 'requests') ?? data.datasets[0];
 			if (preferred) applyDatasetDefaults(preferred);
+
+			if (!initializedFromUrl && typeof window !== 'undefined') {
+				initializedFromUrl = true;
+				const params = new URLSearchParams(window.location.search);
+				const urlSql = params.get('sql');
+				const urlMode = params.get('mode');
+				const urlRun = params.get('run') === '1';
+				if (urlSql) {
+					code = urlSql;
+					codeAtEntry = urlSql;
+					try {
+						const parsed = parseQueryText(urlSql, data);
+						const canUseBuilder =
+							!parsed.filter_expr && !parsed.group_by?.length && !parsed.aggregates?.length;
+						if (canUseBuilder && urlMode !== 'code') {
+							applyCodeRequest(parsed);
+							mode = 'builder';
+						} else {
+							mode = 'code';
+						}
+						if (urlRun) void run();
+					} catch {
+						mode = 'code';
+					}
+				}
+			}
 		}
 	});
+
+	async function copyShareLink() {
+		const { request, error } = buildRequest();
+		if (error || !request || !schema.data || typeof window === 'undefined') {
+			toasts.error(error ?? 'Invalid query.');
+			return;
+		}
+		const sql = mode === 'code' ? code : formatQueryText(request, schema.data);
+		const url = new URL(window.location.href);
+		url.searchParams.set('mode', mode);
+		url.searchParams.set('sql', sql);
+		url.searchParams.set('run', '1');
+		try {
+			await navigator.clipboard.writeText(url.toString());
+			toasts.success('Copied shareable query link.');
+		} catch {
+			toasts.error('Clipboard copy failed.');
+		}
+	}
+
+	function applyPreset(preset: QueryPreset) {
+		if (!schema.data || running) return;
+		code = preset.sql;
+		codeAtEntry = preset.sql;
+		savedCodeDraft = null;
+		modeNotice = null;
+		runError = null;
+		if (preset.mode === 'builder') {
+			try {
+				const parsed = parseQueryText(preset.sql, schema.data);
+				applyCodeRequest(parsed);
+				mode = 'builder';
+			} catch {
+				mode = 'code';
+			}
+		} else {
+			mode = 'code';
+		}
+		void run();
+	}
 
 	function onDatasetChange(name: string) {
 		const spec = schema.data?.datasets.find((d) => d.name === name);
@@ -215,7 +327,7 @@
 				outFilters.push({ field: row.field.trim(), op: row.op });
 				continue;
 			}
-			const coerced = coerceFilterValue(rowKind(row), String(row.value ?? ''));
+			const coerced = coerceFilterValue(rowKind(row), String(row.value ?? ''), row.op);
 			if (!coerced.ok) return { error: `Filter "${row.field}": ${coerced.error}` };
 			outFilters.push({ field: row.field.trim(), op: row.op, value: coerced.value });
 		}
@@ -258,11 +370,20 @@
 			columnSearch = '';
 			filters = (request.filters ?? []).map((f) => {
 				const kind = queryField(schema.data!, spec, f.field)?.filter_kind;
+				let valueStr = '';
+				if (f.value !== undefined) {
+					if ((f.op === 'in' || f.op === 'not_in') && Array.isArray(f.value)) {
+						valueStr = f.value.map(String).join(', ');
+					} else if (kind === 'json' || kind === 'json_path') {
+						valueStr = JSON.stringify(f.value);
+					} else {
+						valueStr = String(f.value);
+					}
+				}
 				return {
 					id: nextId(), field: f.field, op: f.op,
 					custom: !spec.fields.some((field) => field.name === f.field),
-					value: f.value === undefined ? '' : kind === 'json' || kind === 'json_path'
-						? JSON.stringify(f.value) : String(f.value)
+					value: valueStr
 				};
 			});
 			orderBy = (request.order_by ?? spec.default_order).map((o) => ({ id: nextId(), field: o.field, direction: o.direction ?? 'desc' }));
@@ -275,9 +396,15 @@
 		if (next === 'builder') {
 			const built = buildRequest();
 			if (built.request) {
-				if (code !== codeAtEntry) applyCodeRequest(built.request);
-				savedCodeDraft = null;
-				modeNotice = null;
+				if (built.request.filter_expr || built.request.group_by?.length || built.request.aggregates?.length) {
+					savedCodeDraft = code;
+					builderAtCodeError = builderSignature();
+					modeNotice = 'OR/NOT filters and GROUP BY / aggregate queries are editable in Code mode. Your code draft has been kept.';
+				} else {
+					if (code !== codeAtEntry) applyCodeRequest(built.request);
+					savedCodeDraft = null;
+					modeNotice = null;
+				}
 			} else {
 				savedCodeDraft = code;
 				builderAtCodeError = builderSignature();
@@ -354,11 +481,49 @@
 		}
 	}
 
+	const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+	function drillDownHref(ds: string, col: string, val: unknown): string | null {
+		if (typeof val !== 'string' || !UUID_RE.test(val)) return null;
+		const prefix = appBasePath();
+		if (col === 'request_id' || (col === 'id' && ds === 'requests')) {
+			return `${prefix}/requests/${encodeURIComponent(val)}`;
+		}
+		if (col === 'session_id' || (col === 'id' && ds === 'sessions')) {
+			return `${prefix}/sessions/${encodeURIComponent(val)}`;
+		}
+		return null;
+	}
+
+	function isInspectable(val: unknown): boolean {
+		if (val === null || val === undefined) return false;
+		if (typeof val === 'object') return true;
+		return typeof val === 'string' && val.length > 60;
+	}
+
+	function formattedInspectedValue(val: unknown): string {
+		if (typeof val === 'string') return val;
+		try {
+			return JSON.stringify(val, null, 2);
+		} catch {
+			return String(val);
+		}
+	}
+
+	async function copyInspected() {
+		if (!inspectedCell) return;
+		try {
+			await navigator.clipboard.writeText(formattedInspectedValue(inspectedCell.value));
+			toasts.success('Copied cell value.');
+		} catch {
+			toasts.error('Clipboard copy failed.');
+		}
+	}
 </script>
 
 <svelte:head><title>Query · llmtrace</title></svelte:head>
 
-<PageHeader title="Query" description="Explore your traces with the visual builder or write a query." />
+<PageHeader title="Query" description="Explore your traces with the visual builder or SQL-style code." />
 
 {#if schema.loading}
 	<Card><Spinner label="Loading schema…" /></Card>
@@ -366,6 +531,22 @@
 	<Card><ErrorState message={schema.error} onRetry={() => schema.load()} /></Card>
 {:else if schema.data}
 	<div class="flex min-w-0 flex-col gap-4">
+		<div class="flex flex-wrap items-center gap-2">
+			<span class="text-fg-muted inline-flex items-center gap-1 text-xs font-medium">
+				<SparklesIcon size={13} /> Presets:
+			</span>
+			{#each PRESETS as preset (preset.label)}
+				<button
+					type="button"
+					class="btn !px-2.5 !py-1 text-xs"
+					disabled={running}
+					onclick={() => applyPreset(preset)}
+				>
+					{preset.label}
+				</button>
+			{/each}
+		</div>
+
 		<section class="card min-w-0" aria-label="Query composer">
 			<div class="composer-toolbar flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-2">
 				<div class="flex flex-wrap items-center gap-3">
@@ -377,6 +558,9 @@
 					{/if}
 				</div>
 				<div class="flex items-center gap-2">
+					<button type="button" class="btn" onclick={copyShareLink} disabled={running} title="Copy shareable link to this query">
+						<LinkIcon size={15} /> Share
+					</button>
 					<button type="button" class="btn" onclick={exportResults} disabled={running}>
 						<DownloadIcon size={15} /> Export
 					</button>
@@ -425,7 +609,18 @@
 									{:else if inputKind === 'int'}
 										<input class="input condition-value font-mono" aria-label="Filter value" type="number" placeholder="Enter a number" bind:value={row.value} />
 									{:else if inputKind !== 'none'}
-										<input class="input condition-value font-mono" aria-label="Filter value" placeholder={inputKind === 'timestamp' ? 'YYYY-MM-DDTHH:mm:ssZ' : row.custom || rowKind(row) === 'json' ? 'Text or JSON value' : 'Enter a value'} bind:value={row.value} />
+										<input
+											class="input condition-value font-mono"
+											aria-label="Filter value"
+											placeholder={row.op === 'in' || row.op === 'not_in'
+												? 'Comma-separated values (e.g. 429, 500, 503)'
+												: inputKind === 'timestamp'
+													? 'YYYY-MM-DDTHH:mm:ssZ'
+													: row.custom || rowKind(row) === 'json'
+														? 'Text or JSON value'
+														: 'Enter a value'}
+											bind:value={row.value}
+										/>
 									{:else}
 										<span class="condition-value px-3 text-xs text-fg-muted">No value needed</span>
 									{/if}
@@ -518,7 +713,7 @@
 			{:else}
 				<div class="p-4">
 					<div class="mb-3 flex items-center justify-between gap-2">
-						<p class="text-sm text-fg-muted">Filter, sort and select your results</p>
+						<p class="text-sm text-fg-muted">Filter, group, aggregate, and sort results with SQL-style syntax</p>
 						<button type="button" class="btn !px-2 !py-1 text-xs" onclick={formatCode}>Format query</button>
 					</div>
 					{#if savedCodeDraft !== null && code !== savedCodeDraft}
@@ -532,10 +727,9 @@
 					<details class="mt-3 text-sm">
 						<summary class="text-fg-muted cursor-pointer">Syntax & examples</summary>
 						<div class="text-fg-muted mt-2 space-y-2 text-xs">
-							<p>Query {schema.data.datasets.map((d) => d.name).join(', ')}. Combine filters with AND. Use =, !=, &gt;, &gt;=, &lt;, &lt;=, CONTAINS, IS NULL or IS NOT NULL when the field supports them.</p>
-							<pre class="overflow-x-auto rounded-lg bg-[var(--color-surface-muted)] p-3">{`SELECT id, model, status, duration_ms\nFROM requests\nWHERE status >= 400\nORDER BY started_at DESC\nLIMIT 100;`}</pre>
-							<p>Quote text with single quotes. Timestamps include a timezone, for example '2026-09-22T00:00:00+08:00'. Use JSON '{'{"team":"research"}'}' for a JSON value.</p>
-							<p>One SELECT per query, up to {maxLimit} rows. Joins, OR, aggregations and subqueries are not supported. Switching to Builder converts valid conditions; invalid code is kept as a draft while your previous Builder settings are shown.</p>
+							<p>Query {schema.data.datasets.map((d) => d.name).join(', ')}. Combine filters with AND, OR, NOT and parentheses. Use =, !=, &gt;, &gt;=, &lt;, &lt;=, IN (...), NOT IN (...), CONTAINS, IS NULL or IS NOT NULL.</p>
+							<pre class="overflow-x-auto rounded-lg bg-[var(--color-surface-muted)] p-3">{`SELECT model, COUNT(*) AS requests, P95(duration_ms) AS p95_ms\nFROM requests\nWHERE status IN (200, 429, 500) OR error IS NOT NULL\nGROUP BY model\nORDER BY requests DESC\nLIMIT 25;`}</pre>
+							<p>Supports COUNT(*), COUNT(col), SUM(col), AVG(col), MIN(col), MAX(col), P95(col) with GROUP BY. Quote text with single quotes; timestamps include a timezone; use JSON '{'{"team":"research"}'}' for JSON literals.</p>
 						</div>
 					</details>
 				</div>
@@ -554,7 +748,7 @@
 				{#if running}
 					<div class="p-6"><Spinner label="Running query…" /></div>
 				{:else if !result}
-					<div class="p-6"><EmptyState icon={ChartNoAxesColumnIcon} title="No results yet" message="Choose your filters above, then run the query to explore matching rows." /></div>
+					<div class="p-6"><EmptyState icon={ChartNoAxesColumnIcon} title="No results yet" message="Choose a preset or filters above, then run the query to explore matching rows." /></div>
 				{:else if result.rows.length === 0}
 					<div class="p-6"><EmptyState icon={InboxIcon} title="No rows" message="The query returned no rows." /></div>
 				{:else}
@@ -571,11 +765,29 @@
 								{#each result.rows as r, i (i)}
 									<tr style="border-bottom: 1px solid var(--color-border);">
 										{#each result.fields as col (col)}
-											<td class="max-w-[24rem] truncate px-3 py-2 font-mono text-xs" title={displayCell(r[col])}>
-												{#if r[col] === null || r[col] === undefined}
+											{@const val = r[col]}
+											{@const href = drillDownHref(result.dataset, col, val)}
+											<td class="max-w-[24rem] truncate px-3 py-2 font-mono text-xs" title={displayCell(val)}>
+												{#if val === null || val === undefined}
 													<span class="text-fg-muted">—</span>
+												{:else if href}
+													<a
+														{href}
+														class="inline-flex items-center gap-1 text-[var(--color-brand)] hover:underline"
+													>
+														<span>{displayCell(val)}</span>
+														<ExternalLinkIcon size={11} class="shrink-0 opacity-70" />
+													</a>
+												{:else if isInspectable(val)}
+													<button
+														type="button"
+														class="max-w-full cursor-pointer truncate text-left underline decoration-dotted underline-offset-2 hover:text-[var(--color-brand)]"
+														onclick={() => (inspectedCell = { col, value: val })}
+													>
+														{displayCell(val)}
+													</button>
 												{:else}
-													{displayCell(r[col])}
+													{displayCell(val)}
 												{/if}
 											</td>
 										{/each}
@@ -586,6 +798,35 @@
 					</div>
 				{/if}
 			</Card>
+		</div>
+	</div>
+{/if}
+
+{#if inspectedCell}
+	<div
+		class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+		role="dialog"
+		aria-modal="true"
+		aria-label="Inspect cell value"
+	>
+		<div class="card flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden">
+			<div class="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
+				<span class="font-mono text-sm font-medium">{inspectedCell.col}</span>
+				<div class="flex items-center gap-2">
+					<button type="button" class="btn !px-2 !py-1 text-xs" onclick={copyInspected}>
+						<CopyIcon size={13} /> Copy
+					</button>
+					<button
+						type="button"
+						class="btn !px-2 !py-1 text-xs"
+						aria-label="Close cell inspector"
+						onclick={() => (inspectedCell = null)}
+					>
+						<XIcon size={14} />
+					</button>
+				</div>
+			</div>
+			<pre class="overflow-auto p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words">{formattedInspectedValue(inspectedCell.value)}</pre>
 		</div>
 	</div>
 {/if}

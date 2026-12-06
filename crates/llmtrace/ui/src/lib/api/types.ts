@@ -164,6 +164,17 @@ export type HeaderValue = string | RedactedHeader;
 
 export type BodyStatus = 'available' | 'missing' | 'unreadable';
 
+export interface RequestBodies {
+	id: string;
+	bodies_included: boolean;
+	request_body: string;
+	response_body: string;
+	request_body_truncated: boolean;
+	response_body_truncated: boolean;
+	request_body_status: BodyStatus;
+	response_body_status: BodyStatus;
+}
+
 export interface RequestDetail extends RequestSummary {
 	tool_calls: ToolCall[];
 	bodies_included: boolean;
@@ -529,15 +540,31 @@ export type QueryOp =
 	| 'gte'
 	| 'lt'
 	| 'lte'
+	| 'in'
+	| 'not_in'
 	| 'is_null'
 	| 'is_not_null';
 
 export type SortDirection = 'asc' | 'desc';
 
+export type AggregateFn = 'count' | 'sum' | 'avg' | 'min' | 'max' | 'p95';
+
 export interface QueryFilter {
 	field: string;
 	op: QueryOp;
 	value?: unknown;
+}
+
+export type FilterExpr =
+	| ({ kind: 'condition' } & QueryFilter)
+	| { kind: 'and'; items: FilterExpr[] }
+	| { kind: 'or'; items: FilterExpr[] }
+	| { kind: 'not'; item: FilterExpr };
+
+export interface QueryAggregate {
+	fn: AggregateFn;
+	field?: string;
+	alias?: string;
 }
 
 export interface QueryOrder {
@@ -549,6 +576,9 @@ export interface StructuredQueryRequest {
 	dataset: string;
 	fields?: string[];
 	filters?: QueryFilter[];
+	filter_expr?: FilterExpr;
+	group_by?: string[];
+	aggregates?: QueryAggregate[];
 	order_by?: QueryOrder[];
 	limit?: number;
 }
@@ -579,11 +609,20 @@ export interface QuerySchema {
 		max_fields: number;
 		max_filters: number;
 		max_order_by: number;
+		max_group_by?: number;
+		max_aggregates?: number;
+		max_in_values?: number;
+		max_filter_depth?: number;
 		max_limit: number;
 		max_string_value_bytes: number;
 		max_json_value_bytes: number;
 	};
 	sort_directions: SortDirection[];
+	aggregates?: {
+		functions: AggregateFn[];
+		supports_group_by: boolean;
+	};
+	supports_filter_expr?: boolean;
 	plugin_metadata: {
 		dataset: string;
 		field_prefix: string;

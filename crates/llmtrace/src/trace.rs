@@ -744,15 +744,7 @@ fn bound_session_messages(mut messages: Vec<ParsedMessage>) -> (Vec<ParsedMessag
 }
 
 fn truncate_utf8_owned(value: String, max_bytes: usize) -> (String, bool) {
-    if value.len() <= max_bytes {
-        return (value, false);
-    }
-
-    let mut end = max_bytes;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    (value[..end].to_string(), true)
+    crate::util::truncate_utf8_owned(value, max_bytes)
 }
 
 fn merge_effects(

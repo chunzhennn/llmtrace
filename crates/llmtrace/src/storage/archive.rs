@@ -574,7 +574,5 @@ pub(super) fn usize_to_i64_checked(value: usize, label: &str) -> anyhow::Result<
 }
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
+    crate::redaction::sha256_hex(bytes)
 }

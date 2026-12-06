@@ -146,3 +146,67 @@ it('matches tool-only streamed assistant messages echoed with content null', () 
     expect(result.block.reusedCount).toBe(2);
     expect(result.block.messages).toHaveLength(2);
 });
+
+it('ignores volatile cache_control markers when folding repeated turns', () => {
+	const history = new TranscriptHistory();
+	const r1 = record(
+		{
+			messages: [
+				{ role: 'user', content: [{ type: 'text', text: 'hello', cache_control: { type: 'ephemeral' } }] }
+			]
+		},
+		chat('world'),
+		1
+	);
+	history.add(r1, parseRequest(r1));
+	const r2 = record(
+		{
+			messages: [
+				{ role: 'user', content: [{ type: 'text', text: 'hello' }] },
+				{ role: 'assistant', content: 'world', cache_control: { type: 'ephemeral' } },
+				u('follow up')
+			]
+		},
+		chat('next'),
+		2
+	);
+	const result = history.add(r2, parseRequest(r2));
+	expect(result.block.reusedCount).toBe(2);
+	expect(result.block.messages.map((m) => m.content)).toEqual(['follow up', 'next']);
+});
+
+it('keeps folding conversation turns when only the leading system prompt changes', () => {
+	const history = new TranscriptHistory();
+	const r1 = record({ messages: [{ role: 'system', content: 'Date: Day 1' }, u('q1')] }, chat('a1'), 1);
+	history.add(r1, parseRequest(r1));
+
+	// Identical system + conversation folds both
+	const r2 = record({ messages: [{ role: 'system', content: 'Date: Day 1' }, u('q1'), a('a1'), u('q2')] }, chat('a2'), 2);
+	const res2 = history.add(r2, parseRequest(r2));
+	expect(res2.block.reusedCount).toBe(3);
+	expect(res2.block.reusedSystemNode).toBeGreaterThan(0);
+	expect(res2.block.systemChanged).toBeUndefined();
+
+	// Updated system prompt still folds the 4 unchanged conversation messages
+	const r3 = record({ messages: [{ role: 'system', content: 'Date: Day 2' }, u('q1'), a('a1'), u('q2'), a('a2'), u('q3')] }, chat('a3'), 3);
+	const res3 = history.add(r3, parseRequest(r3));
+	expect(res3.block.systemChanged).toBe(true);
+	expect(res3.block.reusedCount).toBe(4);
+	expect(res3.block.messages.map((m) => m.content)).toEqual(['Date: Day 2', 'q3', 'a3']);
+});
+
+it('flags branched turns when a request forks from an earlier prefix node', () => {
+	const history = new TranscriptHistory();
+	const r1 = record({ messages: [u('root')] }, chat('A'), 1);
+	history.add(r1, parseRequest(r1));
+	const r2 = record({ messages: [u('root'), a('A'), u('deep')] }, chat('A2'), 2);
+	const res2 = history.add(r2, parseRequest(r2));
+	expect(res2.block.branched).toBeUndefined();
+
+	// Fork back from u('root')
+	const r3 = record({ messages: [u('root'), u('retry')] }, chat('B'), 3);
+	const res3 = history.add(r3, parseRequest(r3));
+	expect(res3.block.reusedCount).toBe(1);
+	expect(res3.block.branched).toBe(true);
+	expect(res3.block.branchFromRequestId).toBe(r1.request.id);
+});

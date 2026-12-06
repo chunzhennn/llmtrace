@@ -2,6 +2,7 @@
 	import { base } from '$app/paths';
 	import MessageBubble from './MessageBubble.svelte';
 	import ProvidedTools from './ProvidedTools.svelte';
+	import Badge from './Badge.svelte';
 	import type { ToolSet } from '$lib/transcript/tools';
 	import type { ContextNode, TranscriptBlock, TranscriptMessage } from '$lib/transcript/types';
 
@@ -13,10 +14,11 @@
 	} = $props();
 	let expanded = $state(false);
 	const toolSet = $derived(block.toolSetId === null ? undefined : toolSets.get(block.toolSetId));
-	const context = $derived.by(() => {
-		if (!expanded) return [];
+
+	function walkChain(startId: number | undefined): TranscriptMessage[] {
+		if (!startId) return [];
 		const messages: TranscriptMessage[] = [];
-		let id = block.reusedNode;
+		let id = startId;
 		while (id) {
 			const node = contextNodes.get(id);
 			if (!node) break;
@@ -25,10 +27,30 @@
 			id = node.parent;
 		}
 		return messages.reverse();
+	}
+
+	const context = $derived.by(() => {
+		if (!expanded) return [];
+		return [...walkChain(block.reusedSystemNode), ...walkChain(block.reusedNode)];
 	});
 </script>
 
-<div class="flex min-w-0 flex-col gap-6" data-request-id={block.id}>
+<div id={`req-${block.id}`} class="flex min-w-0 flex-col gap-6" data-request-id={block.id}>
+	{#if block.branched || block.systemChanged}
+		<div class="flex flex-wrap items-center gap-2 text-xs">
+			{#if block.branched}
+				<Badge tone="warning">Branched turn</Badge>
+				{#if block.branchFromRequestId}
+					<a class="text-fg-muted hover:text-fg underline underline-offset-2" href={`#req-${block.branchFromRequestId}`}>
+						from Request {block.branchFromRequestId.slice(0, 8)}
+					</a>
+				{/if}
+			{/if}
+			{#if block.systemChanged}
+				<Badge tone="info">System prompt updated</Badge>
+			{/if}
+		</div>
+	{/if}
 	{#if toolSet && (toolSet.tools.length || block.toolsChanged)}
 		<ProvidedTools tools={toolSet.tools} initiallyOpen={block.toolsChanged} repeated={!block.toolsChanged} requestId={block.id} />
 	{/if}

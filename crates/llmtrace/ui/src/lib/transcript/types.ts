@@ -44,10 +44,19 @@ export interface TranscriptBlock {
 	messages: TranscriptMessage[];
 	reusedCount: number;
 	reusedNode: number;
+	/** Leading reused system/developer chain when both system and conversation prefixes were reused. */
+	reusedSystemNode?: number;
+	/** True when leading system/developer instructions changed relative to the previous snapshot. */
+	systemChanged?: boolean;
+	/** True when this request branched from an earlier node rather than continuing the immediately preceding tip. */
+	branched?: boolean;
+	/** Request ID that originally produced the branch ancestor node, if branched. */
+	branchFromRequestId?: string;
 	notices: string[];
 }
 export type TranscriptEvent =
 	| { type: 'header'; header: ExportHeader }
 	| { type: 'request'; block: TranscriptBlock; nodes: ContextNode[]; toolSet?: ToolSet }
+	| { type: 'batch'; events: Extract<TranscriptEvent, { type: 'request' }>[] }
 	| { type: 'end'; end: ExportEnd }
 	| { type: 'error'; message: string; status?: number };

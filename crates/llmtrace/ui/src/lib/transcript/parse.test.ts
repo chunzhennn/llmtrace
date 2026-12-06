@@ -142,6 +142,20 @@ describe('complete captured transcript parsing', () => {
 	});
 });
 
+it('does not concatenate repeated static identifier/type fields across SSE tool call deltas', () => {
+	const parsed = parseRequest(record({ messages: [] }, sse(
+		{ choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":' } }] } }] },
+		{ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '"a.rs"}' } }] } }] },
+		'[DONE]'
+	), 1, true));
+	expect(parsed.output[0].content).toContain('"type": "function"');
+	expect(parsed.output[0].content).not.toContain('functionfunction');
+	expect(parsed.output[0].content).toContain('"id": "call_1"');
+	expect(parsed.output[0].content).not.toContain('call_1call_1');
+	expect(parsed.output[0].content).toContain('"name": "read_file"');
+	expect(parsed.output[0].content).not.toContain('read_fileread_file');
+});
+
 it('preserves unexpected delta keys without mutating object prototypes or allocating huge sparse arrays', () => {
 	const delta = JSON.parse('{"__proto__":{"transcriptPolluted":"yes"},"content":"hello"}');
 	const parsed = parseRequest(record({ messages: [] }, sse(

@@ -127,6 +127,8 @@ fn structured_query_schema_describes_datasets_fields_and_limits() {
             "gte",
             "lt",
             "lte",
+            "in",
+            "not_in",
             "is_null",
             "is_not_null"
         ])
@@ -344,4 +346,151 @@ fn message_truncation_filter_accepts_boolean_values_only() {
         );
         assert_eq!(result.is_ok(), accepted);
     }
+}
+
+#[test]
+fn structured_query_supports_in_not_in_and_gin_pushdown() {
+    let dataset = dataset_spec("requests").unwrap();
+    let mut builder = QueryBuilder::<Postgres>::new("");
+    append_filter(
+        &mut builder,
+        dataset,
+        &QueryFilter {
+            field: "status".into(),
+            op: QueryOp::In,
+            value: Some(json!([429, 500, 503])),
+        },
+    )
+    .unwrap();
+    assert!(builder.sql().contains("status = ANY("));
+
+    let mut builder = QueryBuilder::<Postgres>::new("");
+    append_filter(
+        &mut builder,
+        dataset,
+        &QueryFilter {
+            field: "model".into(),
+            op: QueryOp::NotIn,
+            value: Some(json!(["gpt-4o-mini"])),
+        },
+    )
+    .unwrap();
+    assert!(builder.sql().contains("model <> ALL("));
+
+    let mut builder = QueryBuilder::<Postgres>::new("");
+    append_filter(
+        &mut builder,
+        dataset,
+        &QueryFilter {
+            field: "plugin_metadata.identity.tier".into(),
+            op: QueryOp::Eq,
+            value: Some(json!("enterprise")),
+        },
+    )
+    .unwrap();
+    assert!(builder.sql().contains("plugin_metadata @> "));
+    assert!(builder.sql().contains("plugin_metadata #> "));
+}
+
+#[test]
+fn structured_query_supports_recursive_filter_expr_and_enforces_depth_limit() {
+    let request = StructuredQuery {
+        dataset: "requests".into(),
+        fields: Some(vec!["id".into(), "status".into()]),
+        filters: vec![],
+        filter_expr: Some(FilterExpr::Or {
+            items: vec![
+                FilterExpr::Condition(QueryFilter {
+                    field: "status".into(),
+                    op: QueryOp::Gte,
+                    value: Some(json!(500)),
+                }),
+                FilterExpr::Not {
+                    item: Box::new(FilterExpr::Condition(QueryFilter {
+                        field: "error".into(),
+                        op: QueryOp::IsNull,
+                        value: None,
+                    })),
+                },
+            ],
+        }),
+        group_by: vec![],
+        aggregates: vec![],
+        order_by: vec![],
+        limit: Some(50),
+    };
+    let BuiltStructuredQuery {
+        output_fields: fields,
+        limit,
+        builder: qb,
+        ..
+    } = build_structured_query_sql(&request).unwrap();
+    assert_eq!(fields, vec!["id", "status"]);
+    assert_eq!(limit, 50);
+    let sql = qb.sql();
+    assert!(sql.starts_with("SELECT to_jsonb(q) FROM (SELECT "));
+    assert!(sql.contains(" OR "));
+    assert!(sql.contains("(NOT error IS NULL)"));
+
+    let mut deep = FilterExpr::Condition(QueryFilter {
+        field: "status".into(),
+        op: QueryOp::Eq,
+        value: Some(json!(200)),
+    });
+    for _ in 0..MAX_STRUCTURED_QUERY_FILTER_DEPTH + 1 {
+        deep = FilterExpr::Not {
+            item: Box::new(deep),
+        };
+    }
+    let mut leaves = 0;
+    assert!(validate_filter_expr(&deep, 1, &mut leaves).is_err());
+}
+
+#[test]
+fn structured_query_supports_group_by_and_aggregates() {
+    let request = StructuredQuery {
+        dataset: "requests".into(),
+        fields: None,
+        filters: vec![],
+        filter_expr: None,
+        group_by: vec!["model".into()],
+        aggregates: vec![
+            QueryAggregate {
+                func: AggregateFn::Count,
+                field: None,
+                alias: Some("requests".into()),
+            },
+            QueryAggregate {
+                func: AggregateFn::P95,
+                field: Some("duration_ms".into()),
+                alias: Some("p95_ms".into()),
+            },
+        ],
+        order_by: vec![QueryOrder {
+            field: "requests".into(),
+            direction: SortDirection::Desc,
+        }],
+        limit: Some(20),
+    };
+    let BuiltStructuredQuery {
+        output_fields: fields,
+        builder: qb,
+        ..
+    } = build_structured_query_sql(&request).unwrap();
+    assert_eq!(fields, vec!["model", "requests", "p95_ms"]);
+    let sql = qb.sql();
+    assert!(sql.contains("COUNT(*)::bigint AS \"requests\""));
+    assert!(sql.contains("percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)"));
+    assert!(sql.contains("GROUP BY model"));
+    assert!(sql.contains("ORDER BY \"requests\" DESC"));
+
+    let bad_agg = StructuredQuery {
+        aggregates: vec![QueryAggregate {
+            func: AggregateFn::Avg,
+            field: Some("model".into()),
+            alias: None,
+        }],
+        ..request
+    };
+    assert!(build_structured_query_sql(&bad_agg).is_err());
 }

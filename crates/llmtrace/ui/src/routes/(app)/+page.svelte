@@ -73,11 +73,27 @@
 		return { posture, retention };
 	});
 
+	let autoRefresh = $state(false);
+	const AUTO_REFRESH_MS = 30_000;
+
+	function refreshAll() {
+		void core.load();
+		void recentErrors.load();
+		void slow.load();
+		void ops.load();
+	}
+
 	onMount(() => {
-		core.load();
-		recentErrors.load();
-		slow.load();
-		ops.load();
+		refreshAll();
+	});
+
+	$effect(() => {
+		if (!autoRefresh) return;
+		const timer = setInterval(() => {
+			if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+			refreshAll();
+		}, AUTO_REFRESH_MS);
+		return () => clearInterval(timer);
 	});
 
 	const stats = $derived(core.data?.stats);
@@ -92,10 +108,6 @@
 	const chartData = $derived(usageChartData(core.data?.timeseries.points ?? []));
 
 	const chartOptions = $derived(baseTimeChartOptions());
-
-	const upstreamMax = $derived(
-		Math.max(1, ...(core.data?.summary.top_upstreams ?? []).map((m) => m.request_count))
-	);
 
 	const errorColumns: Column[] = [
 		{ label: 'Time' },
@@ -113,16 +125,25 @@
 	];
 
 	function requestHref(row: RequestSummary): string {
-		return `${base}/requests/${row.id}`;
+		return `${base}/requests/${row.id}?from=${encodeURIComponent(`${base}/`)}`;
 	}
 
 	const postureTone = { ready: 'success', attention: 'warning', fail: 'danger' } as const;
-
 </script>
 
 <svelte:head><title>Overview · llmtrace</title></svelte:head>
 
-<PageHeader title="Overview" description="Stored traffic totals, with trends and investigations for the last 24 hours." />
+<PageHeader title="Overview" description="Stored traffic totals, with trends and investigations for the last 24 hours.">
+	{#snippet actions()}
+		<button type="button" class="btn" class:btn-primary={autoRefresh} onclick={() => (autoRefresh = !autoRefresh)} title="Toggle 30s live auto-refresh">
+			<RefreshCwIcon size={15} class={autoRefresh ? 'animate-spin' : ''} />
+			{autoRefresh ? 'Live (30s)' : 'Auto-refresh'}
+		</button>
+		<button type="button" class="btn" onclick={refreshAll} disabled={core.loading}>
+			<RefreshCwIcon size={15} /> Refresh
+		</button>
+	{/snippet}
+</PageHeader>
 
 {#if core.error}
 	<Card>

@@ -17,7 +17,7 @@
 	import { toasts } from '$lib/state/toast.svelte';
 	import { sessionExportUrl } from '$lib/api/endpoints/sessions';
 	import { streamSessionTranscript } from '$lib/transcript/client';
-	import type { ContextNode, ExportHeader, TranscriptBlock, TranscriptMessage } from '$lib/transcript/types';
+	import type { ContextNode, ExportHeader, TranscriptBlock, TranscriptEvent, TranscriptMessage } from '$lib/transcript/types';
 	import type { ToolSet } from '$lib/transcript/tools';
 
 	const id = $derived(page.params.id ?? '');
@@ -30,11 +30,31 @@
 	let toolSets = $state.raw(new Map<number, ToolSet>());
 	let messageCount = $state(0);
 	let reusedCount = $state(0);
+	let branchCount = $state(0);
+	let systemUpdateCount = $state(0);
+	let filterMode = $state<'all' | 'changes'>('all');
 	let loading = $state(true);
 	let complete = $state(false);
 	let error = $state<string | null>(null);
 	let controller: AbortController | undefined;
 	const user = $derived(header?.session.user_name || header?.session.user_id);
+
+	const visibleBlocks = $derived(
+		filterMode === 'all'
+			? blocks
+			: blocks.filter((b) => b.branched || b.systemChanged || b.toolsChanged || b.notices.length > 0)
+	);
+
+	function applyRequestEvent(event: Extract<TranscriptEvent, { type: 'request' }>) {
+		if (event.toolSet) toolSets.set(event.toolSet.id, event.toolSet);
+		for (const node of event.nodes) contextNodes.set(node.id, node);
+		for (const message of event.block.messages) messagesById.set(message.id, message);
+		blocks.push(event.block);
+		messageCount += event.block.messages.length;
+		reusedCount += event.block.reusedCount;
+		if (event.block.branched) branchCount += 1;
+		if (event.block.systemChanged) systemUpdateCount += 1;
+	}
 
 	async function load(sessionId = id) {
 		controller?.abort();
@@ -44,15 +64,15 @@
 			await streamSessionTranscript(sessionId, current.signal, (event) => {
 				if (event.type === 'header') {
 					header = event.header; blocks = []; messageCount = 0; reusedCount = 0;
+					branchCount = 0; systemUpdateCount = 0; filterMode = 'all';
 					contextNodes = new Map(); messagesById = new Map(); toolSets = new Map();
 				} else if (event.type === 'request') {
-					if (event.toolSet) toolSets.set(event.toolSet.id, event.toolSet);
-					for (const node of event.nodes) contextNodes.set(node.id, node);
-					for (const message of event.block.messages) messagesById.set(message.id, message);
-					blocks.push(event.block);
-					messageCount += event.block.messages.length;
-					reusedCount += event.block.reusedCount;
-				} else if (event.type === 'end') complete = true;
+					applyRequestEvent(event);
+				} else if (event.type === 'batch') {
+					for (const item of event.events) applyRequestEvent(item);
+				} else if (event.type === 'end') {
+					complete = true;
+				}
 			});
 		} catch (reason) {
 			if (!current.signal.aborted) error = reason instanceof Error ? reason.message : 'Could not load transcript.';
@@ -63,6 +83,7 @@
 	$effect(() => {
 		const sessionId = id;
 		header = undefined; blocks = []; messageCount = 0; reusedCount = 0;
+		branchCount = 0; systemUpdateCount = 0;
 		void load(sessionId);
 	});
 	onDestroy(() => controller?.abort());
@@ -71,6 +92,18 @@
 		try { await copyText(id); toasts.success('Session ID copied'); }
 		catch { toasts.error('Could not copy session ID'); }
 	}
+
+	const subtitleText = $derived.by(() => {
+		if (!header) return '';
+		const parts = [
+			`${formatNumber(messageCount)} messages`,
+			`${formatNumber(blocks.length)} of ${formatNumber(header.request_count)} requests`,
+			`${formatNumber(reusedCount)} repeated context messages folded`
+		];
+		if (branchCount > 0) parts.push(`${formatNumber(branchCount)} branch${branchCount === 1 ? '' : 'es'}`);
+		if (systemUpdateCount > 0) parts.push(`${formatNumber(systemUpdateCount)} system prompt change${systemUpdateCount === 1 ? '' : 's'}`);
+		return parts.join(' · ');
+	});
 </script>
 
 <svelte:head><title>Transcript · llmtrace</title></svelte:head>
@@ -92,13 +125,24 @@
 {:else if error && !header}
 	<Card><ErrorState message={error} onRetry={() => load()} /></Card>
 {:else if header}
-	<Card title="Conversation" bodyClass="p-4 md:p-6"
-		subtitle={`${formatNumber(messageCount)} messages · ${formatNumber(blocks.length)} of ${formatNumber(header.request_count)} requests · ${formatNumber(reusedCount)} repeated context messages folded`}>
-		{#if !blocks.length && complete}
+	<Card title="Conversation" bodyClass="p-4 md:p-6" subtitle={subtitleText}>
+		{#snippet actions()}
+			{#if branchCount > 0 || systemUpdateCount > 0}
+				<div class="flex items-center gap-1 text-xs" role="group" aria-label="Transcript view filter">
+					<button type="button" class="btn btn-sm" class:btn-primary={filterMode === 'all'} onclick={() => (filterMode = 'all')}>
+						All turns
+					</button>
+					<button type="button" class="btn btn-sm" class:btn-primary={filterMode === 'changes'} onclick={() => (filterMode = 'changes')}>
+						Branches & changes
+					</button>
+				</div>
+			{/if}
+		{/snippet}
+		{#if !visibleBlocks.length && complete}
 			<EmptyState icon={MessageCircleIcon} title="No messages" message="This session has no captured requests." />
 		{:else}
 			<ol class="flex min-w-0 flex-col gap-6" aria-label="Conversation requests">
-				{#each blocks as block (block.id)}
+				{#each visibleBlocks as block (block.id)}
 					<li class="min-w-0"><TranscriptRequest {block} {contextNodes} {messagesById} {toolSets} /></li>
 				{/each}
 			</ol>

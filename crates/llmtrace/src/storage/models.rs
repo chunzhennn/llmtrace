@@ -170,25 +170,6 @@ impl Serialize for ErrorRateCounts {
 }
 
 #[derive(Debug, Serialize, FromRow)]
-pub(super) struct NamedMetric {
-    pub name: String,
-    pub request_count: i64,
-    pub error_count: i64,
-    pub avg_duration_ms: Option<i64>,
-    pub avg_ttft_ms: Option<i64>,
-}
-
-#[derive(Debug, Serialize, FromRow)]
-pub(super) struct ErrorMetric {
-    pub name: String,
-    pub error_count: i64,
-    pub proxy_error_count: i64,
-    pub http_5xx_count: i64,
-    pub avg_duration_ms: Option<i64>,
-    pub max_duration_ms: Option<i64>,
-}
-
-#[derive(Debug, Serialize, FromRow)]
 pub(super) struct LatencyMetrics {
     pub request_count: i64,
     pub duration_count: i64,
@@ -208,25 +189,17 @@ pub(super) struct LatencyMetrics {
 }
 
 #[derive(Debug, Serialize, FromRow)]
-pub(super) struct NamedLatencyMetrics {
-    #[serde(flatten)]
-    #[sqlx(flatten)]
-    pub metrics: LatencyMetrics,
-    pub name: String,
-}
-
-#[derive(Debug, Serialize, FromRow)]
-pub(super) struct ApiKeyUsage {
-    pub api_key_hash: String,
-    pub request_count: i64,
-    pub error_count: i64,
-    pub session_count: i64,
+pub(super) struct TokenUsageStats {
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     pub estimated_cost_microusd: Option<i64>,
     pub tool_call_count: Option<i64>,
     pub usage_known_count: i64,
     pub priced_request_count: i64,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+pub(super) struct ByteLatencyStats {
     pub bytes_in: i64,
     pub bytes_out: i64,
     pub captured_bytes: i64,
@@ -236,6 +209,28 @@ pub(super) struct ApiKeyUsage {
     pub max_ttft_ms: Option<i64>,
     pub first_seen_at: Option<DateTime<Utc>>,
     pub last_seen_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+pub(super) struct P95LatencyStats {
+    pub duration_count: i64,
+    pub p95_duration_ms: Option<i64>,
+    pub ttft_count: i64,
+    pub p95_ttft_ms: Option<i64>,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+pub(super) struct ApiKeyUsage {
+    pub api_key_hash: String,
+    pub request_count: i64,
+    pub error_count: i64,
+    pub session_count: i64,
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub tokens: TokenUsageStats,
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub latency: ByteLatencyStats,
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -251,19 +246,12 @@ pub(super) struct UpstreamHealth {
     pub http_5xx_count: i64,
     pub no_status_count: i64,
     pub session_count: i64,
-    pub bytes_in: i64,
-    pub bytes_out: i64,
-    pub captured_bytes: i64,
-    pub duration_count: i64,
-    pub avg_duration_ms: Option<i64>,
-    pub max_duration_ms: Option<i64>,
-    pub p95_duration_ms: Option<i64>,
-    pub ttft_count: i64,
-    pub avg_ttft_ms: Option<i64>,
-    pub max_ttft_ms: Option<i64>,
-    pub p95_ttft_ms: Option<i64>,
-    pub first_seen_at: Option<DateTime<Utc>>,
-    pub last_seen_at: Option<DateTime<Utc>>,
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub latency: ByteLatencyStats,
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub p95: P95LatencyStats,
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -277,25 +265,15 @@ pub(super) struct ModelUsage {
     pub upstream_count: i64,
     pub api_key_count: i64,
     pub session_count: i64,
-    pub input_tokens: Option<i64>,
-    pub output_tokens: Option<i64>,
-    pub estimated_cost_microusd: Option<i64>,
-    pub tool_call_count: Option<i64>,
-    pub usage_known_count: i64,
-    pub priced_request_count: i64,
-    pub bytes_in: i64,
-    pub bytes_out: i64,
-    pub captured_bytes: i64,
-    pub duration_count: i64,
-    pub avg_duration_ms: Option<i64>,
-    pub max_duration_ms: Option<i64>,
-    pub p95_duration_ms: Option<i64>,
-    pub ttft_count: i64,
-    pub avg_ttft_ms: Option<i64>,
-    pub max_ttft_ms: Option<i64>,
-    pub p95_ttft_ms: Option<i64>,
-    pub first_seen_at: Option<DateTime<Utc>>,
-    pub last_seen_at: Option<DateTime<Utc>>,
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub tokens: TokenUsageStats,
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub latency: ByteLatencyStats,
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub p95: P95LatencyStats,
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -308,27 +286,17 @@ pub(super) struct UserUsage {
     pub proxy_error_count: i64,
     pub http_5xx_count: i64,
     pub session_count: i64,
-    pub input_tokens: Option<i64>,
-    pub output_tokens: Option<i64>,
-    pub estimated_cost_microusd: Option<i64>,
-    pub tool_call_count: Option<i64>,
-    pub usage_known_count: i64,
-    pub priced_request_count: i64,
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub tokens: TokenUsageStats,
     pub api_key_count: i64,
     pub upstream_count: i64,
-    pub bytes_in: i64,
-    pub bytes_out: i64,
-    pub captured_bytes: i64,
-    pub duration_count: i64,
-    pub avg_duration_ms: Option<i64>,
-    pub max_duration_ms: Option<i64>,
-    pub p95_duration_ms: Option<i64>,
-    pub ttft_count: i64,
-    pub avg_ttft_ms: Option<i64>,
-    pub max_ttft_ms: Option<i64>,
-    pub p95_ttft_ms: Option<i64>,
-    pub first_seen_at: Option<DateTime<Utc>>,
-    pub last_seen_at: Option<DateTime<Utc>>,
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub latency: ByteLatencyStats,
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub p95: P95LatencyStats,
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -359,12 +327,6 @@ pub(super) struct AuditEvent {
     pub user_id: Option<String>,
     pub remote_addr: Option<String>,
     pub detail: Value,
-}
-
-#[derive(Serialize, FromRow)]
-pub(super) struct Facet<T> {
-    pub value: T,
-    pub request_count: i64,
 }
 
 #[derive(Serialize, FromRow)]

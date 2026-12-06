@@ -126,41 +126,63 @@ async fn rotate_batch(pool: &PgPool, config: &StorageConfig) -> anyhow::Result<u
     let mut size = footprint.retained_bytes;
     let limit = i64::try_from(config.rotate_size_bytes)?;
     let mut deleted = 0;
-    if size > limit {
-        let ids: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM request_traces ORDER BY started_at, id LIMIT $1 FOR UPDATE",
+    if size > limit && Instant::now() < deadline {
+        // Lock the oldest batch and estimate freed bytes in one query before
+        // executing a single set-based DELETE for the selected prefix.
+        let candidates: Vec<(Uuid, i64)> = sqlx::query_as(
+            r#"WITH oldest AS (
+                    SELECT id,
+                           started_at,
+                           octet_length(request_body_compressed)::bigint
+                               + octet_length(response_body_compressed)::bigint AS inline_bytes
+                    FROM request_traces
+                    ORDER BY started_at, id
+                    LIMIT $1
+                    FOR UPDATE
+                ),
+                sole_segments AS (
+                    SELECT r.trace_id, SUM(s.compressed_bytes)::bigint AS archive_bytes
+                    FROM payload_archive_records r
+                    JOIN payload_archive_segments s ON s.id = r.segment_id
+                    WHERE r.trace_id IN (SELECT id FROM oldest)
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM payload_archive_records other
+                          WHERE other.segment_id = r.segment_id
+                            AND other.trace_id <> r.trace_id
+                      )
+                    GROUP BY r.trace_id
+                )
+                SELECT o.id, (o.inline_bytes + COALESCE(ss.archive_bytes, 0))::bigint AS freed
+                FROM oldest o
+                LEFT JOIN sole_segments ss ON ss.trace_id = o.id
+                ORDER BY o.started_at, o.id"#,
         )
         .bind(config.retention_prune_batch_size)
         .fetch_all(&mut *tx)
         .await?;
-        for id in ids {
-            // Shared legacy segments only release space at their last request.
-            let freed: i64 = sqlx::query_scalar(
-                r#"SELECT (COALESCE((SELECT SUM(s.compressed_bytes)
-                    FROM payload_archive_segments s
-                    WHERE EXISTS (SELECT 1 FROM payload_archive_records r WHERE r.segment_id = s.id AND r.trace_id = $1)
-                      AND NOT EXISTS (SELECT 1 FROM payload_archive_records r WHERE r.segment_id = s.id AND r.trace_id <> $1)), 0)
-                    + (SELECT octet_length(request_body_compressed)::bigint
-                              + octet_length(response_body_compressed)::bigint
-                       FROM request_traces WHERE id = $1))::bigint"#,
-            )
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
-            deleted += sqlx::query("DELETE FROM request_traces WHERE id = $1")
-                .bind(id)
+
+        let mut to_delete = Vec::new();
+        for (id, freed) in candidates {
+            to_delete.push(id);
+            size = size.saturating_sub(freed);
+            if size <= limit {
+                break;
+            }
+        }
+        if !to_delete.is_empty() {
+            deleted = sqlx::query("DELETE FROM request_traces WHERE id = ANY($1)")
+                .bind(&to_delete)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
-            size = size.saturating_sub(freed);
-            if size <= limit || Instant::now() >= deadline {
-                break;
-            }
         }
     }
     tx.commit().await?;
     Ok(deleted)
 }
+
+const ARCHIVE_FILE_DELETE_BATCH: i64 = 64;
 
 async fn collect_archive_files(
     pool: &PgPool,
@@ -169,10 +191,13 @@ async fn collect_archive_files(
 ) -> anyhow::Result<bool> {
     while Instant::now() < deadline {
         let mut tx = pool.begin().await?;
-        let key: Option<String> = sqlx::query_scalar(
-            "SELECT storage_key FROM archive_file_deletions ORDER BY queued_at, storage_key LIMIT 1 FOR UPDATE SKIP LOCKED",
-        ).fetch_optional(&mut *tx).await?;
-        let Some(key) = key else {
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT storage_key FROM archive_file_deletions ORDER BY queued_at, storage_key LIMIT $1 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(ARCHIVE_FILE_DELETE_BATCH)
+        .fetch_all(&mut *tx)
+        .await?;
+        if keys.is_empty() {
             // Another instance may be deleting the remaining files. Wait for a
             // subsequent pass before evicting additional requests.
             let empty: bool =
@@ -181,16 +206,26 @@ async fn collect_archive_files(
                     .await?;
             tx.commit().await?;
             return Ok(empty);
-        };
-        let path = archive_file_path(&archive.filesystem_root, &key)?;
-        tokio::task::spawn_blocking(move || match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error).context("failed to remove retired archive file"),
+        }
+        let mut paths = Vec::with_capacity(keys.len());
+        for key in &keys {
+            paths.push(archive_file_path(&archive.filesystem_root, key)?);
+        }
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            for path in paths {
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error).context("failed to remove retired archive file");
+                    }
+                }
+            }
+            Ok(())
         })
         .await??;
-        sqlx::query("DELETE FROM archive_file_deletions WHERE storage_key = $1")
-            .bind(&key)
+        sqlx::query("DELETE FROM archive_file_deletions WHERE storage_key = ANY($1)")
+            .bind(&keys)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;

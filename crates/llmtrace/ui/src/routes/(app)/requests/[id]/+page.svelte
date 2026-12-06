@@ -26,7 +26,7 @@
 	import Skeleton from '$lib/components/Skeleton.svelte';
 	import { createResource } from '$lib/utils/resource.svelte';
 	import * as requestsApi from '$lib/api/endpoints/requests';
-	import type { RequestDetail } from '$lib/api/types';
+	import type { RequestBodies, RequestDetail } from '$lib/api/types';
 	import { formatDateTime, formatDuration, formatMs, formatBytes, formatCost, formatTokens } from '$lib/utils/format';
 
 	const id = $derived(page.params.id ?? '');
@@ -44,7 +44,6 @@
 		requestsApi.getRequest(id, signal), () => id
 	);
 
-
 	const tabIds = ['overview', 'request', 'declared-tools', 'response', 'tools', 'plugins', 'raw'];
 	const activeTab = $derived(tabIds.includes(page.url.searchParams.get('tab') ?? '') ? page.url.searchParams.get('tab')! : 'overview');
 	function tabHref(tab: string) {
@@ -55,11 +54,28 @@
 	function selectTab(tab: string) {
 		void goto(tabHref(tab), { replaceState: true, noScroll: true, keepFocus: true });
 	}
-	const payload = createResource<RequestDetail>((signal) => requestsApi.getRequest(page.params.id ?? '', signal, true));
+
+	const payload = createResource<RequestBodies>((signal) => requestsApi.getRequestBodies(id, signal));
+	let attemptedPayloadId = $state<string | null>(null);
 	const needsPayload = $derived(['request', 'declared-tools', 'response', 'raw', 'tools'].includes(activeTab));
+
 	$effect(() => {
-		if (needsPayload && payload.data?.id !== id) payload.load();
+		const currentId = id;
+		if (attemptedPayloadId !== null && attemptedPayloadId !== currentId) {
+			attemptedPayloadId = null;
+			payload.reset();
+		}
+		if (needsPayload && payload.data?.id !== currentId && attemptedPayloadId !== currentId) {
+			attemptedPayloadId = currentId;
+			void payload.load();
+		}
 	});
+
+	function retryPayload() {
+		attemptedPayloadId = id;
+		void payload.load();
+	}
+
 	const requestData = $derived.by(() => {
 		const captured = payload.data;
 		if (!captured || captured.id !== id) return { value: undefined, notice: null };
@@ -94,6 +110,11 @@
 		return typeof entry?.[1] === 'string' ? entry[1] : null;
 	});
 
+	const mergedRaw = $derived(
+		detail.data && payload.data && payload.data.id === detail.data.id
+			? { ...detail.data, ...payload.data }
+			: detail.data
+	);
 </script>
 
 <svelte:head><title>Request · llmtrace</title></svelte:head>
@@ -136,10 +157,10 @@
 
 	<div class="mt-4">
 		{#if needsPayload && payload.error}
-            <Card><ErrorState message={payload.error} onRetry={() => payload.load()} /></Card>
-        {:else if needsPayload && (!payload.data || payload.data.id !== id)}
-            <Card><Skeleton height="12rem" /></Card>
-        {:else if activeTab === 'overview'}
+			<Card><ErrorState message={payload.error} onRetry={retryPayload} /></Card>
+		{:else if needsPayload && (!payload.data || payload.data.id !== id)}
+			<Card><Skeleton height="12rem" /></Card>
+		{:else if activeTab === 'overview'}
 			<div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
 				<Card title="Summary">
 					<div class="grid grid-cols-1 gap-x-6 sm:grid-cols-2">
@@ -152,12 +173,12 @@
 						<KeyValue label="Bytes out" value={formatBytes(d.bytes_out)} />
 						<KeyValue label="Request kind" value={requestKindLabel(d.request_kind)} />
 						<KeyValue label="Model" value={d.model} />
-                        <KeyValue label="Input tokens" value={formatTokens(d.input_tokens)} />
-                        <KeyValue label="Output tokens" value={formatTokens(d.output_tokens)} />
-                        <KeyValue label="Cached input" value={formatTokens(d.cached_input_tokens)} />
-                        <KeyValue label="Estimated token cost" value={formatCost(d.estimated_cost_microusd)} />
-                        <KeyValue label="Payload capture" value={d.tags.includes('capture_interrupted') ? 'Interrupted — partial response' : d.request_body_truncated || d.response_body_truncated ? 'Partial — capture limit or interrupted upload' : 'No truncation recorded'} />
-                        <KeyValue label="Usage coverage" value={d.usage_complete ? 'Reported by upstream' : 'Missing or partial'} />
+						<KeyValue label="Input tokens" value={formatTokens(d.input_tokens)} />
+						<KeyValue label="Output tokens" value={formatTokens(d.output_tokens)} />
+						<KeyValue label="Cached input" value={formatTokens(d.cached_input_tokens)} />
+						<KeyValue label="Estimated token cost" value={formatCost(d.estimated_cost_microusd)} />
+						<KeyValue label="Payload capture" value={d.tags.includes('capture_interrupted') ? 'Interrupted — partial response' : d.request_body_truncated || d.response_body_truncated ? 'Partial — capture limit or interrupted upload' : 'No truncation recorded'} />
+						<KeyValue label="Usage coverage" value={d.usage_complete ? 'Reported by upstream' : 'Missing or partial'} />
 					</div>
 				</Card>
 				<Card title="Routing & identity">
@@ -169,9 +190,14 @@
 						<KeyValue label="API key hash" value={d.api_key_hash} mono />
 						<KeyValue label="Session">
 							{#if d.session_id}
-								<a class="hover:underline" style="color: var(--color-brand);" href={`${base}/sessions/${d.session_id}`}>
-									{d.session_key ?? d.session_id}
-								</a>
+								<div class="flex flex-wrap items-center gap-3">
+									<a class="hover:underline" style="color: var(--color-brand);" href={`${base}/sessions/${d.session_id}?from=${encodeURIComponent(page.url.pathname + page.url.search)}`}>
+										{d.session_key ?? d.session_id}
+									</a>
+									<a class="text-fg-muted text-xs underline underline-offset-2 hover:text-fg" href={`${base}/sessions/${d.session_id}/transcript`}>
+										Transcript
+									</a>
+								</div>
 							{:else}
 								—
 							{/if}
@@ -196,7 +222,7 @@
 						status={payload.data?.request_body_status}
 						contentType={requestContentType}
 						byteSize={d.request_body_bytes}
-						truncated={d.request_body_truncated}
+						truncated={payload.data?.request_body_truncated ?? d.request_body_truncated}
 						filename={`request-${d.id}.txt`}
 					/>
 				</Card>
@@ -218,7 +244,7 @@
 						status={payload.data?.response_body_status}
 						contentType={d.content_type}
 						byteSize={d.response_body_bytes}
-						truncated={d.response_body_truncated}
+						truncated={payload.data?.response_body_truncated ?? d.response_body_truncated}
 						filename={`response-${d.id}.txt`}
 					/>
 				</Card>
@@ -240,7 +266,7 @@
 					{/if}
 				</Card>
 			</div>
-        {:else if activeTab === 'plugins'}
+		{:else if activeTab === 'plugins'}
 			{#if pluginNames.length === 0}
 				<Card><EmptyState icon={BoxIcon} title="No plugin metadata" message="No plugins enriched this request." /></Card>
 			{:else}
@@ -254,7 +280,7 @@
 			{/if}
 		{:else if activeTab === 'raw'}
 			<Card title="Raw trace JSON" bodyClass="p-4">
-				<JsonViewer value={payload.data} maxHeight="40rem" />
+				<JsonViewer value={mergedRaw} maxHeight="40rem" />
 			</Card>
 		{/if}
 	</div>

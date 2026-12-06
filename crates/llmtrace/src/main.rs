@@ -15,6 +15,7 @@ mod storage;
 mod trace;
 mod types;
 mod ui;
+mod util;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

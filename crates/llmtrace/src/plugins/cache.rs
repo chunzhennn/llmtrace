@@ -13,7 +13,7 @@
 //! in cache structures. `cache_get` returns `0` for a miss and `-1` for a
 //! rejected call; `cache_put` returns `0` on success and `-1` on rejection.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -35,16 +35,90 @@ pub(super) struct PluginCache {
     metrics: RuntimeMetrics,
 }
 
+/// Intrusive doubly-linked list over a slab for O(1) LRU get/put/evict.
 #[derive(Default)]
 struct CacheState {
-    entries: HashMap<String, CachedValue>,
-    /// Front is the least recently used key; mirrors `entries` exactly.
-    order: VecDeque<String>,
+    entries: HashMap<String, usize>,
+    nodes: Vec<Option<CacheNode>>,
+    free: Vec<usize>,
+    /// Least recently used node index.
+    head: Option<usize>,
+    /// Most recently used node index.
+    tail: Option<usize>,
 }
 
-struct CachedValue {
+struct CacheNode {
+    key: String,
     value: Vec<u8>,
     expires_at: Instant,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+impl CacheState {
+    fn unlink(&mut self, index: usize) {
+        let (prev, next) = match self.nodes[index].as_mut() {
+            Some(node) => (node.prev.take(), node.next.take()),
+            None => return,
+        };
+        if let Some(prev_idx) = prev {
+            if let Some(prev_node) = self.nodes[prev_idx].as_mut() {
+                prev_node.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(next_idx) = next {
+            if let Some(next_node) = self.nodes[next_idx].as_mut() {
+                next_node.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    fn push_back(&mut self, index: usize) {
+        let old_tail = self.tail;
+        if let Some(node) = self.nodes[index].as_mut() {
+            node.prev = old_tail;
+            node.next = None;
+        }
+        if let Some(tail_idx) = old_tail {
+            if let Some(tail_node) = self.nodes[tail_idx].as_mut() {
+                tail_node.next = Some(index);
+            }
+        } else {
+            self.head = Some(index);
+        }
+        self.tail = Some(index);
+    }
+
+    fn move_to_back(&mut self, index: usize) {
+        if self.tail == Some(index) {
+            return;
+        }
+        self.unlink(index);
+        self.push_back(index);
+    }
+
+    fn remove_index(&mut self, index: usize) {
+        self.unlink(index);
+        if let Some(node) = self.nodes[index].take() {
+            self.entries.remove(&node.key);
+            self.free.push(index);
+        }
+    }
+
+    fn allocate(&mut self, node: CacheNode) -> usize {
+        if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        }
+    }
 }
 
 impl PluginCache {
@@ -63,33 +137,26 @@ impl PluginCache {
         }
         let digest = crate::redaction::sha256_hex(key);
         let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        match state
-            .entries
-            .get(&digest)
-            .map(|entry| (entry.value.clone(), entry.expires_at))
-        {
-            Some((value, expires_at)) if Instant::now() < expires_at => {
-                if let Some(position) = state
-                    .order
-                    .iter()
-                    .position(|candidate| *candidate == digest)
-                {
-                    state.order.remove(position);
-                    state.order.push_back(digest);
-                }
-                self.metrics.plugin_cache_hit();
-                Some(value)
-            }
-            Some(_) => {
-                state.entries.remove(&digest);
-                state.order.retain(|candidate| *candidate != digest);
-                self.metrics.plugin_cache_miss();
-                None
-            }
+        let Some(&index) = state.entries.get(&digest) else {
+            self.metrics.plugin_cache_miss();
+            return None;
+        };
+        let (value, expires_at) = match state.nodes[index].as_ref() {
+            Some(node) => (node.value.clone(), node.expires_at),
             None => {
+                state.entries.remove(&digest);
                 self.metrics.plugin_cache_miss();
-                None
+                return None;
             }
+        };
+        if Instant::now() < expires_at {
+            state.move_to_back(index);
+            self.metrics.plugin_cache_hit();
+            Some(value)
+        } else {
+            state.remove_index(index);
+            self.metrics.plugin_cache_miss();
+            None
         }
     }
 
@@ -107,36 +174,32 @@ impl PluginCache {
             Duration::from_secs(ttl_secs)
         };
         let digest = crate::redaction::sha256_hex(key);
+        let expires_at = Instant::now() + ttl;
         let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        if !state.entries.contains_key(&digest) {
+        if let Some(&index) = state.entries.get(&digest) {
+            if let Some(node) = state.nodes[index].as_mut() {
+                node.value = value.to_vec();
+                node.expires_at = expires_at;
+            }
+            state.move_to_back(index);
+        } else {
             // Evict before inserting so a full cache never grows past capacity.
             while state.entries.len() >= self.capacity {
-                match state.order.pop_front() {
-                    Some(evicted) => {
-                        state.entries.remove(&evicted);
-                    }
+                match state.head {
+                    Some(lru_idx) => state.remove_index(lru_idx),
                     None => break,
                 }
             }
+            let slot = state.allocate(CacheNode {
+                key: digest.clone(),
+                value: value.to_vec(),
+                expires_at,
+                prev: None,
+                next: None,
+            });
+            state.entries.insert(digest, slot);
+            state.push_back(slot);
         }
-        if state
-            .entries
-            .insert(
-                digest.clone(),
-                CachedValue {
-                    value: value.to_vec(),
-                    expires_at: Instant::now() + ttl,
-                },
-            )
-            .is_some()
-            && let Some(position) = state
-                .order
-                .iter()
-                .position(|candidate| *candidate == digest)
-        {
-            state.order.remove(position);
-        }
-        state.order.push_back(digest);
         self.metrics.plugin_cache_store();
         true
     }

@@ -19,13 +19,29 @@ export function canonical(value: unknown): string {
 	return JSON.stringify(value, (_key, item) => object(item)
 		? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
 }
+function stripTransportPart(part: Obj): Obj {
+	const cleaned: Obj = {};
+	for (const [key, v] of Object.entries(part)) {
+		if (key === 'cache_control') continue;
+		if (key === 'annotations' && Array.isArray(v) && v.length === 0) continue;
+		cleaned[key] = v;
+	}
+	return cleaned;
+}
+
 function normalizedContent(value: unknown): unknown {
 	if (value == null) return null;
 	if (typeof value === 'string') return [{ type: 'text', text: value }];
-	if (Array.isArray(value)) return value.map(part => object(part)
-		&& ['text', 'input_text', 'output_text'].includes(String(part.type))
-		&& typeof part.text === 'string' && Object.keys(part).every(key => key === 'type' || key === 'text')
-		? { type: 'text', text: part.text } : part);
+	if (Array.isArray(value)) return value.map(part => {
+		if (!object(part)) return part;
+		const cleaned = stripTransportPart(part);
+		if (['text', 'input_text', 'output_text'].includes(String(cleaned.type))
+			&& typeof cleaned.text === 'string'
+			&& Object.keys(cleaned).every(key => key === 'type' || key === 'text')) {
+			return { type: 'text', text: cleaned.text };
+		}
+		return cleaned;
+	});
 	return value;
 }
 function displayContent(value: unknown): string {
@@ -42,14 +58,18 @@ function message(value: unknown, fallback = 'user'): ParsedMessage {
 	if (!object(value)) value = { role: fallback, content: value };
 	const raw = value as Obj;
 	const role = typeof raw.role === 'string' ? raw.role : fallback;
-	// Only empty optional chat fields are equivalent to their absence. Unknown fields are preserved.
-	const extra = Object.fromEntries(Object.entries(raw).filter(([key, v]) => key !== 'role' && key !== 'content'
+	// Display preserves transport metadata (e.g. cache_control) for auditing; identity ignores volatile
+	// transport-only markers so moving prompt-cache breakpoints never breaks prefix deduplication.
+	const displayExtra = Object.fromEntries(Object.entries(raw).filter(([key, v]) => key !== 'role' && key !== 'content'
 		&& !(key === 'type' && v === 'message')
 		&& !(['refusal', 'reasoning', 'reasoning_content', 'annotations', 'tool_calls'].includes(key)
 			&& (v == null || (Array.isArray(v) && v.length === 0)))));
+	const identityExtra = Object.fromEntries(Object.entries(displayExtra).filter(([key, v]) =>
+		key !== 'cache_control' && !(key === 'status' && v === 'completed')));
+	const rawContent = raw.content === '' && Array.isArray(raw.tool_calls) && raw.tool_calls.length > 0 ? null : raw.content;
 	let content = displayContent(raw.content);
-	if (Object.keys(extra).length) content += (content ? '\n\n' : '') + JSON.stringify(extra, null, 2);
-	return { role, content, identity: canonical({ role, content: normalizedContent(raw.content), ...extra }) };
+	if (Object.keys(displayExtra).length) content += (content ? '\n\n' : '') + JSON.stringify(displayExtra, null, 2);
+	return { role, content, identity: canonical({ role, content: normalizedContent(rawContent), ...identityExtra }) };
 }
 function item(value: unknown, fallback: string): ParsedMessage {
 	if (!object(value)) return message(value, fallback);
@@ -114,11 +134,15 @@ function safeDelta(value: unknown): boolean {
 	if (Array.isArray(value)) return value.every(safeDelta);
 	return !object(value) || (validIndex(value.index) && Object.values(value).every(safeDelta));
 }
+const STATIC_DELTA_STRING_KEYS = new Set(['role', 'id', 'type', 'name', 'call_id', 'tool_call_id', 'finish_reason']);
 // OpenAI chat deltas, including reasoning, audio and all indexed tool calls.
 function mergeDelta(target: Obj, delta: Obj) {
 	for (const [key, value] of Object.entries(delta)) {
 		if (key === 'index') continue;
-		if (key === 'role') { set(target, key, value); continue; }
+		if (typeof value === 'string' && STATIC_DELTA_STRING_KEYS.has(key)) {
+			if (value.length > 0 || !has(target, key)) set(target, key, value);
+			continue;
+		}
 		if (typeof value === 'string') append(target, key, value);
 		else if (Array.isArray(value)) {
 			const parts = Array.isArray(target[key]) ? target[key] as unknown[] : [];

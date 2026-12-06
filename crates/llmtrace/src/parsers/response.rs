@@ -367,14 +367,10 @@ fn bounded(value: &str, truncated: &mut bool) -> String {
 }
 
 fn append_bounded(target: &mut String, value: &str, truncated: &mut bool) {
-    let mut end = value
-        .len()
-        .min(MAX_TOOL_TEXT_BYTES.saturating_sub(target.len()));
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    *truncated |= end < value.len();
-    target.push_str(&value[..end]);
+    let remaining = MAX_TOOL_TEXT_BYTES.saturating_sub(target.len());
+    let prefix = crate::util::truncate_utf8_prefix(value, remaining);
+    *truncated |= prefix.len() < value.len();
+    target.push_str(prefix);
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ import { formatQueryText, parseQueryText, queryErrorMessage, QueryTextError } fr
 import { querySuggestions } from './query-completion';
 import { coerceFilterValue } from './query';
 
-const comparisons: QueryOp[] = ['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'is_null', 'is_not_null'];
+const comparisons: QueryOp[] = ['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in', 'not_in', 'is_null', 'is_not_null'];
 const field = (name: string, filter_kind: string | null, operators: QueryOp[] = comparisons): FieldSpec => ({ name, filter_kind, operators });
 const schema: QuerySchema = {
 	limits: { max_fields: 64, max_filters: 32, max_order_by: 8, max_limit: 500, max_string_value_bytes: 4096, max_json_value_bytes: 16384 },
@@ -77,14 +77,48 @@ describe('query statement parsing', () => {
 		expect(compiled.filters).toEqual(q.filters);
 		expect(compiled.order_by).toEqual(schema.datasets[0].default_order);
 	});
+	it('parses OR, NOT, parentheses, and IN / NOT IN lists into structured requests', () => {
+		const q = parse("SELECT id, status FROM requests WHERE (status >= 500 OR status IN (408, 429)) AND NOT (model NOT IN ('gpt-4o')) LIMIT 20");
+		expect(q.filters).toEqual([]);
+		expect(q.filter_expr).toEqual({
+			kind: 'and',
+			items: [
+				{
+					kind: 'or',
+					items: [
+						{ kind: 'condition', field: 'status', op: 'gte', value: 500 },
+						{ kind: 'condition', field: 'status', op: 'in', value: [408, 429] }
+					]
+				},
+				{
+					kind: 'not',
+					item: { kind: 'condition', field: 'model', op: 'not_in', value: ['gpt-4o'] }
+				}
+			]
+		});
+		const formatted = formatQueryText(q, schema);
+		expect(parse(formatted).filter_expr).toEqual(q.filter_expr);
+	});
+	it('parses GROUP BY and aggregate functions with optional aliases', () => {
+		const q = parse('SELECT model, COUNT(*) AS total, AVG(status) AS avg_status FROM requests GROUP BY model ORDER BY total DESC LIMIT 10');
+		expect(q.group_by).toEqual(['model']);
+		expect(q.aggregates).toEqual([
+			{ fn: 'count', alias: 'total' },
+			{ fn: 'avg', field: 'status', alias: 'avg_status' }
+		]);
+		expect(q.order_by).toEqual([{ field: 'total', direction: 'desc' }]);
+		expect(parse(formatQueryText(q, schema))).toEqual(q);
+	});
 	it.each([
 		'SELECT id FROM users', 'SELECT password FROM requests',
 		'SELECT id FROM sessions WHERE plugin_metadata.identity.team = 1',
 		'SELECT plugin_metadata.bad..path FROM requests',
 		'SELECT id FROM requests; DELETE FROM requests',
-		'SELECT id FROM requests WHERE status = 200 OR status = 400',
 		'SELECT id FROM requests JOIN sessions ON id = id',
-		'SELECT count(*) FROM requests', 'DELETE FROM requests',
+		'DELETE FROM requests',
+		'SELECT model, COUNT(*) FROM requests',
+		'SELECT AVG(model) FROM requests',
+		'SELECT SUM(*) FROM requests',
 		'SELECT id FROM requests LIMIT 501', 'SELECT id FROM requests LIMIT 1.5',
 		'SELECT id FROM requests LIMIT 0', 'SELECT id FROM requests LIMIT -2',
 		'SELECT id FROM requests WHERE status = 1.1',
@@ -139,7 +173,7 @@ describe('query completion', () => {
 	});
 	it('offers boolean values, clause keywords and ordering directions', () => {
 		expect(labels('SELECT id FROM requests WHERE usage_complete = |')).toEqual(['TRUE', 'FALSE']);
-		expect(labels('SELECT id FROM requests WHERE status = 200 |')).toEqual(['AND', 'ORDER BY', 'LIMIT']);
+		expect(labels('SELECT id FROM requests WHERE status = 200 |')).toEqual(['AND', 'OR', 'GROUP BY', 'ORDER BY', 'LIMIT']);
 		expect(labels('SELECT id FROM requests ORDER BY id |')).toEqual(['ASC', 'DESC', 'LIMIT']);
 	});
 		it('does not suggest completions inside strings, comments or quoted identifiers', () => {

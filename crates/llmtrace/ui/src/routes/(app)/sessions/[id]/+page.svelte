@@ -92,6 +92,9 @@
 	{/snippet}
 	{#snippet actions()}
 		<a class="btn" href={listReturnHref(page.url.searchParams.get('from'), `${base}/sessions`)}><ChevronLeftIcon size={16} /> Back</a>
+		<button type="button" class="btn" onclick={loadSession} disabled={loading}>
+			<RefreshCwIcon size={15} class={loading ? 'animate-spin' : ''} /> Refresh
+		</button>
 		<a class="btn" href={`${base}/sessions/${id}/transcript${page.url.search}`}><MessageCircleIcon size={16} /> View transcript</a>
 		{#if session}
 			<a class="btn" href={sessionsApi.sessionExportUrl(id)} download>

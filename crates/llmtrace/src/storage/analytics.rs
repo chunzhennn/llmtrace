@@ -29,13 +29,8 @@ enum Breakdown {
     Latency,
 }
 impl Breakdown {
-    fn query(
-        self,
-        group: GroupBy,
-        cutoff: DateTime<Utc>,
-        limit: i64,
-    ) -> QueryBuilder<'static, Postgres> {
-        let (fields, filter, order) = match self {
+    fn spec(self) -> (&'static str, &'static str, &'static str) {
+        match self {
             Self::Usage => (USAGE_COLUMNS, "", " ORDER BY request_count DESC, name ASC"),
             Self::Errors => (
                 ERROR_COLUMNS,
@@ -47,42 +42,47 @@ impl Breakdown {
                 "",
                 " HAVING COUNT(duration_ms) > 0 OR COUNT(ttft_ms) > 0 ORDER BY p95_duration_ms DESC NULLS LAST, request_count DESC, name ASC",
             ),
-        };
-        let mut query = QueryBuilder::new(format!(
-            "SELECT {} AS name, {fields} FROM trace_requests WHERE started_at >= ",
-            group.sql()
-        ));
-        query
-            .push_bind(cutoff)
-            .push(filter)
-            .push(" GROUP BY 1")
-            .push(order)
-            .push(" LIMIT ")
-            .push_bind(limit);
-        query
+        }
     }
 }
 
-async fn breakdowns<T>(
+/// Evaluate all requested breakdowns over a single materialized scan of `trace_requests`.
+async fn breakdowns(
     tx: &mut Transaction<'_, Postgres>,
     kind: Breakdown,
     cutoff: DateTime<Utc>,
     limit: i64,
     groups: &[(&str, GroupBy)],
-) -> anyhow::Result<serde_json::Map<String, Value>>
-where
-    T: for<'r> FromRow<'r, sqlx::postgres::PgRow> + Serialize + Send + Unpin,
-{
-    let mut result = serde_json::Map::new();
-    for (name, group) in groups {
-        let rows = kind
-            .query(*group, cutoff, limit)
-            .build_query_as::<T>()
-            .fetch_all(&mut **tx)
-            .await?;
-        result.insert((*name).into(), serde_json::to_value(rows)?);
+) -> anyhow::Result<serde_json::Map<String, Value>> {
+    let (fields, filter, order) = kind.spec();
+    let mut query = QueryBuilder::<Postgres>::new(
+        "WITH windowed AS MATERIALIZED (SELECT model, upstream_host, request_kind, status, error, duration_ms, ttft_ms FROM trace_requests WHERE started_at >= ",
+    );
+    query.push_bind(cutoff);
+    query.push(filter);
+    query.push(") SELECT jsonb_build_object(");
+    for (index, (name, group)) in groups.iter().enumerate() {
+        if index > 0 {
+            query.push(", ");
+        }
+        query.push_bind((*name).to_string());
+        query.push(", COALESCE((SELECT jsonb_agg(to_jsonb(t)) FROM (SELECT ");
+        query.push(group.sql());
+        query.push(" AS name, ");
+        query.push(fields);
+        query.push(" FROM windowed GROUP BY 1");
+        query.push(order);
+        query.push(" LIMIT ");
+        query.push_bind(limit);
+        query.push(") t), '[]'::jsonb)");
     }
-    Ok(result)
+    query.push(")");
+
+    let value: Value = query.build_query_scalar().fetch_one(&mut **tx).await?;
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Ok(serde_json::Map::new()),
+    }
 }
 
 const ERROR_SOURCE_SQL: &str = r#"CASE
@@ -130,7 +130,88 @@ pub(super) const ERROR_SUMMARY_TOTALS_SQL: &str = r#"
         WHERE started_at >= $1
           AND (error IS NOT NULL OR status >= 400)
         "#;
-pub(super) const UPSTREAM_HEALTH_SQL: &str = r#"
+macro_rules! byte_latency_sql {
+    ($p:literal) => {
+        concat!(
+            "COALESCE(SUM(",
+            $p,
+            "bytes_in), 0)::bigint AS bytes_in, ",
+            "COALESCE(SUM(",
+            $p,
+            "bytes_out), 0)::bigint AS bytes_out, ",
+            "COALESCE(SUM(",
+            $p,
+            "request_body_bytes + ",
+            $p,
+            "response_body_bytes), 0)::bigint AS captured_bytes, ",
+            "AVG(",
+            $p,
+            "duration_ms)::bigint AS avg_duration_ms, ",
+            "MAX(",
+            $p,
+            "duration_ms)::bigint AS max_duration_ms, ",
+            "AVG(",
+            $p,
+            "ttft_ms)::bigint AS avg_ttft_ms, ",
+            "MAX(",
+            $p,
+            "ttft_ms)::bigint AS max_ttft_ms, ",
+            "MIN(",
+            $p,
+            "started_at) AS first_seen_at, ",
+            "MAX(",
+            $p,
+            "started_at) AS last_seen_at"
+        )
+    };
+}
+
+macro_rules! p95_latency_sql {
+    ($p:literal) => {
+        concat!(
+            "COUNT(",
+            $p,
+            "duration_ms)::bigint AS duration_count, ",
+            "(percentile_cont(0.95) WITHIN GROUP (ORDER BY ",
+            $p,
+            "duration_ms))::bigint AS p95_duration_ms, ",
+            "COUNT(",
+            $p,
+            "ttft_ms)::bigint AS ttft_count, ",
+            "(percentile_cont(0.95) WITHIN GROUP (ORDER BY ",
+            $p,
+            "ttft_ms))::bigint AS p95_ttft_ms"
+        )
+    };
+}
+
+macro_rules! token_usage_sql {
+    ($p:literal) => {
+        concat!(
+            "SUM(",
+            $p,
+            "input_tokens)::bigint AS input_tokens, ",
+            "SUM(",
+            $p,
+            "output_tokens)::bigint AS output_tokens, ",
+            "SUM(",
+            $p,
+            "estimated_cost_microusd)::bigint AS estimated_cost_microusd, ",
+            "SUM(",
+            $p,
+            "tool_call_count)::bigint AS tool_call_count, ",
+            "COUNT(*) FILTER (WHERE ",
+            $p,
+            "usage_complete)::bigint AS usage_known_count, ",
+            "COUNT(",
+            $p,
+            "estimated_cost_microusd)::bigint AS priced_request_count"
+        )
+    };
+}
+
+pub(super) const UPSTREAM_HEALTH_SQL: &str = concat!(
+    r#"
         SELECT COALESCE(NULLIF(upstream_host, ''), 'unknown') AS upstream_host,
                COUNT(*)::bigint AS request_count,
                COUNT(*) FILTER (WHERE error IS NOT NULL OR status >= 400)::bigint AS error_count,
@@ -141,26 +222,21 @@ pub(super) const UPSTREAM_HEALTH_SQL: &str = r#"
                COUNT(*) FILTER (WHERE status >= 500)::bigint AS http_5xx_count,
                COUNT(*) FILTER (WHERE status IS NULL)::bigint AS no_status_count,
                COUNT(DISTINCT session_id) FILTER (WHERE session_id IS NOT NULL)::bigint AS session_count,
-               COALESCE(SUM(bytes_in), 0)::bigint AS bytes_in,
-               COALESCE(SUM(bytes_out), 0)::bigint AS bytes_out,
-               COALESCE(SUM(request_body_bytes + response_body_bytes), 0)::bigint AS captured_bytes,
-               COUNT(duration_ms)::bigint AS duration_count,
-               AVG(duration_ms)::bigint AS avg_duration_ms,
-               MAX(duration_ms)::bigint AS max_duration_ms,
-               (percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms))::bigint AS p95_duration_ms,
-               COUNT(ttft_ms)::bigint AS ttft_count,
-               AVG(ttft_ms)::bigint AS avg_ttft_ms,
-               MAX(ttft_ms)::bigint AS max_ttft_ms,
-               (percentile_cont(0.95) WITHIN GROUP (ORDER BY ttft_ms))::bigint AS p95_ttft_ms,
-               MIN(started_at) AS first_seen_at,
-               MAX(started_at) AS last_seen_at
+               "#,
+    byte_latency_sql!(""),
+    ", ",
+    p95_latency_sql!(""),
+    r#"
         FROM trace_requests
         WHERE started_at >= $1
         GROUP BY 1
         ORDER BY error_count DESC, p95_duration_ms DESC NULLS LAST, request_count DESC, upstream_host ASC
         LIMIT $2
-        "#;
-pub(super) const MODEL_USAGE_SQL: &str = r#"
+        "#
+);
+
+pub(super) const MODEL_USAGE_SQL: &str = concat!(
+    r#"
         SELECT COALESCE(NULLIF(model, ''), 'unknown') AS model,
                COUNT(*)::bigint AS request_count,
                COUNT(*) FILTER (WHERE error IS NOT NULL OR status >= 400)::bigint AS error_count,
@@ -169,32 +245,23 @@ pub(super) const MODEL_USAGE_SQL: &str = r#"
                COUNT(DISTINCT upstream_host) FILTER (WHERE upstream_host IS NOT NULL AND upstream_host <> '')::bigint AS upstream_count,
                COUNT(DISTINCT api_key_hash) FILTER (WHERE api_key_hash IS NOT NULL AND api_key_hash <> '')::bigint AS api_key_count,
                COUNT(DISTINCT session_id) FILTER (WHERE session_id IS NOT NULL)::bigint AS session_count,
-               COALESCE(SUM(bytes_in), 0)::bigint AS bytes_in,
-               COALESCE(SUM(bytes_out), 0)::bigint AS bytes_out,
-               COALESCE(SUM(request_body_bytes + response_body_bytes), 0)::bigint AS captured_bytes,
-               COUNT(duration_ms)::bigint AS duration_count,
-               AVG(duration_ms)::bigint AS avg_duration_ms,
-               MAX(duration_ms)::bigint AS max_duration_ms,
-               (percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms))::bigint AS p95_duration_ms,
-               COUNT(ttft_ms)::bigint AS ttft_count,
-               AVG(ttft_ms)::bigint AS avg_ttft_ms,
-               MAX(ttft_ms)::bigint AS max_ttft_ms,
-               (percentile_cont(0.95) WITHIN GROUP (ORDER BY ttft_ms))::bigint AS p95_ttft_ms,
-               MIN(started_at) AS first_seen_at,
-               MAX(started_at) AS last_seen_at
-               , SUM(input_tokens)::bigint AS input_tokens
-               , SUM(output_tokens)::bigint AS output_tokens
-               , SUM(estimated_cost_microusd)::bigint AS estimated_cost_microusd
-               , SUM(tool_call_count)::bigint AS tool_call_count
-               , COUNT(*) FILTER (WHERE usage_complete)::bigint AS usage_known_count
-               , COUNT(estimated_cost_microusd)::bigint AS priced_request_count
+               "#,
+    byte_latency_sql!(""),
+    ", ",
+    p95_latency_sql!(""),
+    ", ",
+    token_usage_sql!(""),
+    r#"
         FROM trace_requests
         WHERE started_at >= $1
         GROUP BY 1
         ORDER BY request_count DESC, error_count DESC, model ASC
         LIMIT $2
-        "#;
-pub(super) const USER_USAGE_SQL: &str = r#"
+        "#
+);
+
+pub(super) const USER_USAGE_SQL: &str = concat!(
+    r#"
         SELECT COALESCE(NULLIF(s.user_id, ''), 'unknown') AS user_id,
                COALESCE(NULLIF(s.user_name, ''), 'unknown') AS user_name,
                COUNT(*)::bigint AS request_count,
@@ -204,52 +271,33 @@ pub(super) const USER_USAGE_SQL: &str = r#"
                COUNT(DISTINCT r.session_id) FILTER (WHERE r.session_id IS NOT NULL)::bigint AS session_count,
                COUNT(DISTINCT r.api_key_hash) FILTER (WHERE r.api_key_hash IS NOT NULL AND r.api_key_hash <> '')::bigint AS api_key_count,
                COUNT(DISTINCT r.upstream_host) FILTER (WHERE r.upstream_host IS NOT NULL AND r.upstream_host <> '')::bigint AS upstream_count,
-               COALESCE(SUM(r.bytes_in), 0)::bigint AS bytes_in,
-               COALESCE(SUM(r.bytes_out), 0)::bigint AS bytes_out,
-               COALESCE(SUM(r.request_body_bytes + r.response_body_bytes), 0)::bigint AS captured_bytes,
-               COUNT(r.duration_ms)::bigint AS duration_count,
-               AVG(r.duration_ms)::bigint AS avg_duration_ms,
-               MAX(r.duration_ms)::bigint AS max_duration_ms,
-               (percentile_cont(0.95) WITHIN GROUP (ORDER BY r.duration_ms))::bigint AS p95_duration_ms,
-               COUNT(r.ttft_ms)::bigint AS ttft_count,
-               AVG(r.ttft_ms)::bigint AS avg_ttft_ms,
-               MAX(r.ttft_ms)::bigint AS max_ttft_ms,
-               (percentile_cont(0.95) WITHIN GROUP (ORDER BY r.ttft_ms))::bigint AS p95_ttft_ms,
-               MIN(r.started_at) AS first_seen_at,
-               MAX(r.started_at) AS last_seen_at
-               , SUM(r.input_tokens)::bigint AS input_tokens
-               , SUM(r.output_tokens)::bigint AS output_tokens
-               , SUM(r.estimated_cost_microusd)::bigint AS estimated_cost_microusd
-               , SUM(r.tool_call_count)::bigint AS tool_call_count
-               , COUNT(*) FILTER (WHERE r.usage_complete)::bigint AS usage_known_count
-               , COUNT(r.estimated_cost_microusd)::bigint AS priced_request_count
+               "#,
+    byte_latency_sql!("r."),
+    ", ",
+    p95_latency_sql!("r."),
+    ", ",
+    token_usage_sql!("r."),
+    r#"
         FROM trace_requests r
         LEFT JOIN trace_sessions s ON s.id = r.session_id
         WHERE r.started_at >= $1
         GROUP BY 1, 2
         ORDER BY request_count DESC, user_id ASC, user_name ASC
         LIMIT $2
-        "#;
-pub(super) const API_KEY_USAGE_SQL: &str = r#"
+        "#
+);
+
+pub(super) const API_KEY_USAGE_SQL: &str = concat!(
+    r#"
         SELECT api_key_hash,
                COUNT(*)::bigint AS request_count,
                COUNT(*) FILTER (WHERE error IS NOT NULL OR status >= 400)::bigint AS error_count,
                COUNT(DISTINCT session_id) FILTER (WHERE session_id IS NOT NULL)::bigint AS session_count,
-               COALESCE(SUM(bytes_in), 0)::bigint AS bytes_in,
-               COALESCE(SUM(bytes_out), 0)::bigint AS bytes_out,
-               COALESCE(SUM(request_body_bytes + response_body_bytes), 0)::bigint AS captured_bytes,
-               AVG(duration_ms)::bigint AS avg_duration_ms,
-               MAX(duration_ms)::bigint AS max_duration_ms,
-               AVG(ttft_ms)::bigint AS avg_ttft_ms,
-               MAX(ttft_ms)::bigint AS max_ttft_ms,
-               MIN(started_at) AS first_seen_at,
-               MAX(started_at) AS last_seen_at
-               , SUM(input_tokens)::bigint AS input_tokens
-               , SUM(output_tokens)::bigint AS output_tokens
-               , SUM(estimated_cost_microusd)::bigint AS estimated_cost_microusd
-               , SUM(tool_call_count)::bigint AS tool_call_count
-               , COUNT(*) FILTER (WHERE usage_complete)::bigint AS usage_known_count
-               , COUNT(estimated_cost_microusd)::bigint AS priced_request_count
+               "#,
+    byte_latency_sql!(""),
+    ", ",
+    token_usage_sql!(""),
+    r#"
         FROM trace_requests
         WHERE started_at >= $1
           AND api_key_hash IS NOT NULL
@@ -257,7 +305,8 @@ pub(super) const API_KEY_USAGE_SQL: &str = r#"
         GROUP BY api_key_hash
         ORDER BY request_count DESC, api_key_hash ASC
         LIMIT $2
-        "#;
+        "#
+);
 pub(super) const DATA_OVERVIEW_ROLLUPS_SQL: &str = r#"
         SELECT COALESCE(SUM(total), 0)::bigint AS request_count,
                COALESCE(SUM(errors), 0)::bigint AS error_count,
@@ -561,7 +610,7 @@ pub async fn usage_summary(
     .fetch_all(&mut *tx)
     .await?;
 
-    let mut result = breakdowns::<NamedMetric>(
+    let mut result = breakdowns(
         &mut tx,
         Breakdown::Usage,
         cutoff,
@@ -609,7 +658,7 @@ pub async fn error_summary(
         .fetch_one(&mut *tx)
         .await?;
 
-    let mut result = breakdowns::<ErrorMetric>(
+    let mut result = breakdowns(
         &mut tx,
         Breakdown::Errors,
         cutoff,
@@ -658,7 +707,7 @@ pub async fn latency_summary(
     .fetch_one(&mut *tx)
     .await?;
 
-    let mut result = breakdowns::<NamedLatencyMetrics>(
+    let mut result = breakdowns(
         &mut tx,
         Breakdown::Latency,
         cutoff,
@@ -764,10 +813,8 @@ pub async fn usage_timeseries(
                    COALESCE(SUM(ttft_count), 0)::bigint AS ttft_count,
                    COALESCE(SUM(ttft_sum_ms), 0)::bigint AS ttft_sum_ms
             FROM trace_rollups_minute
-            WHERE bucket >= "#,
+            WHERE bucket >= (SELECT start_bucket FROM bounds) AND bucket <= "#,
     );
-    builder.push_bind(cutoff);
-    builder.push(" AND bucket <= ");
     builder.push_bind(now);
     builder.push(
         r#"

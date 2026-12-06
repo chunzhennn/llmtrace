@@ -2,6 +2,7 @@
 	import ActivityIcon from '@lucide/svelte/icons/activity';
 	import ClockIcon from '@lucide/svelte/icons/clock';
 	import DownloadIcon from '@lucide/svelte/icons/download';
+	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
 	import ListIcon from '@lucide/svelte/icons/list';
 	import MessageCircleIcon from '@lucide/svelte/icons/message-circle';
 	import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert';
@@ -79,11 +80,27 @@
 	const errors = createResource<ErrorSummary>((signal) => analytics.errorSummary({ since_hours: hours }, signal));
 
 	const resources = { summary, timeseries, latency, 'api-keys': apiKeys, users, models, upstreams, errors };
-	$effect(() => {
-		void hours;
-		void bucket;
+	const loadedKeys = new Map<string, string>();
+
+	function tabCacheKey(activeTab: string): string {
+		return activeTab === 'timeseries' ? `${hours}:${bucket}` : String(hours);
+	}
+
+	function refreshActiveTab() {
 		const resource = resources[tab as keyof typeof resources];
-		void resource?.load();
+		if (!resource) return;
+		loadedKeys.set(tab, tabCacheKey(tab));
+		void resource.load();
+	}
+
+	$effect(() => {
+		const activeTab = tab;
+		const key = tabCacheKey(activeTab);
+		const resource = resources[activeTab as keyof typeof resources];
+		if (!resource) return;
+		if (loadedKeys.get(activeTab) === key && resource.data !== undefined && !resource.error) return;
+		loadedKeys.set(activeTab, key);
+		void resource.load();
 	});
 
 	function setParam(key: string, value: string, fallback: string) {
@@ -107,7 +124,6 @@
 	const chartOptions = $derived(baseTimeChartOptions());
 
 	const summaryTotals = $derived(summary.data?.totals);
-	const upstreamMax = $derived(Math.max(1, ...(summary.data?.top_upstreams ?? []).map((m) => m.request_count)));
 
 	const latencyColumns: Column[] = [
 		{ label: 'Name' },
@@ -166,6 +182,9 @@
 
 <PageHeader title="Analytics" description="Usage, latency, and error breakdowns across the selected window.">
 	{#snippet actions()}
+		<button type="button" class="btn" onclick={refreshActiveTab} title="Refresh active analytics tab">
+			<RefreshCwIcon size={15} /> Refresh
+		</button>
 		<TimeWindowSelect value={hours} onChange={(h) => setParam('hours', String(h), String(DEFAULT_HOURS))} />
 	{/snippet}
 </PageHeader>

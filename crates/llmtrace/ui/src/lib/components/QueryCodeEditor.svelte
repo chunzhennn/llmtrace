@@ -47,7 +47,7 @@
 				doc: value,
 				extensions: [
 					lineNumbers(), history(), drawSelection(), highlightActiveLine(), EditorView.lineWrapping,
-					sql({ dialect: SQLDialect.define({ keywords: 'select from where and order by limit asc desc contains is not null true false json', caseInsensitiveIdentifiers: true }) }),
+					sql({ dialect: SQLDialect.define({ keywords: 'select from where and or not in group by order limit asc desc contains is null true false json as count sum avg min max p95', caseInsensitiveIdentifiers: true }) }),
 					syntaxHighlighting(HighlightStyle.define([
 						{ tag: tags.keyword, color: 'var(--color-brand)' },
 						{ tag: tags.string, color: 'var(--color-success)' },

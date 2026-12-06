@@ -12,6 +12,15 @@ export interface QuerySuggestion {
 const keyword = (label: string): QuerySuggestion => ({ label, type: 'keyword' });
 const quotedName = (name: string) => /^[a-z_][a-z0-9_]*$/.test(name) ? name : `"${name.replaceAll('"', '""')}"`;
 
+const AGG_SUGGESTIONS: QuerySuggestion[] = [
+	{ label: 'COUNT(*)', type: 'function', detail: 'aggregate', apply: 'COUNT(*) AS count' },
+	{ label: 'SUM()', type: 'function', detail: 'aggregate', apply: 'SUM(' },
+	{ label: 'AVG()', type: 'function', detail: 'aggregate', apply: 'AVG(' },
+	{ label: 'MIN()', type: 'function', detail: 'aggregate', apply: 'MIN(' },
+	{ label: 'MAX()', type: 'function', detail: 'aggregate', apply: 'MAX(' },
+	{ label: 'P95()', type: 'function', detail: 'aggregate', apply: 'P95(' }
+];
+
 /** Return only suggestions supported by the server schema and the editor grammar. */
 export function querySuggestions(text: string, position: number, schema: QuerySchema): { from: number; options: QuerySuggestion[] } {
 	const before = text.slice(0, position);
@@ -42,30 +51,36 @@ export function querySuggestions(text: string, position: number, schema: QuerySc
 	let options: QuerySuggestion[];
 	if (!tokens.length) options = [keyword('SELECT')];
 	else if (last === 'FROM') options = schema.datasets.map((d) => ({ label: d.name, type: 'class', detail: 'dataset', apply: quotedName(d.name), info: `${d.fields.length} queryable fields` }));
-	else if (last === 'ORDER') options = [keyword('BY')];
+	else if (last === 'ORDER' || last === 'GROUP') options = [keyword('BY')];
 	else if (last === 'IS') options = [keyword('NULL'), keyword('NOT NULL')];
 	else if (last === 'NOT' && words.at(-2) === 'IS') options = [keyword('NULL')];
 	else if (last === 'LIMIT') options = [25, 100, schema.limits.max_limit].filter((n, i, all) => all.indexOf(n) === i).map((n) => ({ label: String(n), type: 'constant', detail: 'rows' }));
 	else {
 		let clause = '';
-		for (const token of tokens) if (token.kind === 'word' && ['SELECT', 'FROM', 'WHERE', 'ORDER', 'LIMIT'].includes(token.text.toUpperCase())) clause = token.text.toUpperCase();
+		for (const token of tokens) if (token.kind === 'word' && ['SELECT', 'FROM', 'WHERE', 'GROUP', 'ORDER', 'LIMIT'].includes(token.text.toUpperCase())) clause = token.text.toUpperCase();
 		const previous = tokens.at(-1);
 		const fieldName = previous?.kind === 'word' ? previous.text.toLowerCase() : previous?.text;
 		const field = dataset && fieldName ? queryField(schema, dataset, fieldName) : undefined;
-		if (clause === 'SELECT') options = [...names(), keyword('FROM'), { label: '*', type: 'keyword', detail: 'all dataset fields' }];
-		else if (clause === 'FROM') options = ['WHERE', 'ORDER BY', 'LIMIT'].map(keyword);
+		if (clause === 'SELECT') options = [...names(), ...AGG_SUGGESTIONS, keyword('FROM'), { label: '*', type: 'keyword', detail: 'all dataset fields' }];
+		else if (clause === 'FROM') options = ['WHERE', 'GROUP BY', 'ORDER BY', 'LIMIT'].map(keyword);
+		else if (clause === 'GROUP') options = last === 'BY' || last === ',' ? names() : ['ORDER BY', 'LIMIT'].map(keyword);
 		else if (clause === 'ORDER') options = last === 'BY' || last === ',' ? names() : ['ASC', 'DESC', 'LIMIT'].map(keyword);
 		else if (clause === 'WHERE') {
-			if (last === 'WHERE' || last === 'AND') options = names().filter((o) => o.label.startsWith(schema.plugin_metadata.field_prefix) || (dataset?.fields.find((f) => f.name === o.label)?.operators.length ?? 0) > 0);
-			else if (field) options = field.operators.map((op) => keyword(queryOperators[op]));
-			else if (['=', '!=', '<>', '>', '>=', '<', '<=', 'CONTAINS'].includes(last ?? '')) {
+			if (last === 'WHERE' || last === 'AND' || last === 'OR' || last === 'NOT' || last === '(') {
+				options = [
+					...names().filter((o) => o.label.startsWith(schema.plugin_metadata.field_prefix) || (dataset?.fields.find((f) => f.name === o.label)?.operators.length ?? 0) > 0),
+					keyword('NOT')
+				];
+			} else if (field) {
+				options = field.operators.map((op) => keyword(queryOperators[op]));
+			} else if (['=', '!=', '<>', '>', '>=', '<', '<=', 'CONTAINS'].includes(last ?? '')) {
 				const name = tokens.at(-2)?.text;
 				const kind = name && dataset ? queryField(schema, dataset, name)?.filter_kind : null;
 				if (kind === 'bool') options = ['TRUE', 'FALSE'].map(keyword);
 				else if (kind === 'int') options = [0, 200, 400, 500].map((n) => ({ label: String(n), type: 'constant' }));
 				else if (kind === 'json' || kind === 'json_path') options = [keyword('TRUE'), keyword('FALSE'), { label: "JSON '{}'", type: 'keyword', detail: 'JSON value' }];
 				else options = [];
-			} else options = ['AND', 'ORDER BY', 'LIMIT'].map(keyword);
+			} else options = ['AND', 'OR', 'GROUP BY', 'ORDER BY', 'LIMIT'].map(keyword);
 		} else options = [];
 	}
 	return { from, options };

@@ -62,6 +62,7 @@ struct RequestListQuery {
     max_duration_ms: Option<i64>,
     limit: Option<i64>,
     offset: Option<i64>,
+    cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,6 +172,7 @@ pub fn router() -> Router<AppState> {
         .route("/requests/slow", get(slow_requests))
         .route("/requests/export.jsonl", get(export_requests_jsonl))
         .route("/requests/{id}", get(get_request))
+        .route("/requests/{id}/bodies", get(get_request_bodies))
         .route("/sessions", get(list_sessions))
         .route("/sessions/{id}/export.jsonl", get(export_session_jsonl))
         .route(
@@ -382,6 +384,18 @@ async fn get_request(
     )
     .await
     {
+        Ok(Some(value)) => Json(value).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "request not found"})),
+        )
+            .into_response(),
+        Err(error) => api_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+async fn get_request_bodies(State(state): State<AppState>, Path(id): Path<Uuid>) -> Response {
+    match storage::get_request_bodies(&state.pool, id, &state.config.archive).await {
         Ok(Some(value)) => Json(value).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
@@ -864,18 +878,16 @@ fn export_rows(value: &Value, key: &str, filename: &str, fallback: &'static str)
 }
 
 fn jsonl_response(rows: &[Value], filename: &str, fallback_filename: &'static str) -> Response {
-    let mut body = String::new();
-    for row in rows {
-        match serde_json::to_string(row) {
-            Ok(line) => {
-                body.push_str(&line);
-                body.push('\n');
-            }
-            Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.into()),
-        }
-    }
+    let row_count = rows.len();
+    let owned_rows: Vec<Value> = rows.to_vec();
+    let stream = futures_util::stream::iter(owned_rows.into_iter().map(|row| {
+        serde_json::to_vec(&row).map(|mut line| {
+            line.push(b'\n');
+            bytes::Bytes::from(line)
+        })
+    }));
 
-    let mut response = (StatusCode::OK, body).into_response();
+    let mut response = (StatusCode::OK, Body::from_stream(stream)).into_response();
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
@@ -891,7 +903,7 @@ fn jsonl_response(rows: &[Value], filename: &str, fallback_filename: &'static st
     );
     headers.insert(
         EXPORT_ROWS_HEADER,
-        HeaderValue::from_str(&rows.len().to_string())
+        HeaderValue::from_str(&row_count.to_string())
             .unwrap_or_else(|_| HeaderValue::from_static("0")),
     );
     response
@@ -909,6 +921,7 @@ fn request_list_filters(query: RequestListQuery) -> Result<storage::RequestListF
     let api_key_hash = normalize_request_filter("api_key_hash", query.api_key_hash)?;
     let status_class = normalize_status_class_filter(query.status_class)?;
 
+    let cursor = normalize_request_cursor(query.cursor)?;
     Ok(storage::RequestListFilters {
         q,
         status: query.status,
@@ -925,6 +938,7 @@ fn request_list_filters(query: RequestListQuery) -> Result<storage::RequestListF
         max_duration_ms: duration_range.max_duration_ms,
         limit: query.limit,
         offset: query.offset,
+        cursor,
     })
 }
 
@@ -952,6 +966,22 @@ fn normalize_text(
         return Err(format!("{field} must be at most {max_bytes} bytes"));
     }
     Ok(Some(value.to_owned()))
+}
+
+fn normalize_request_cursor(
+    value: Option<String>,
+) -> Result<Option<storage::RequestCursor>, String> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_REQUEST_TIME_FILTER_BYTES {
+        return Err("cursor parameter is too long".to_string());
+    }
+    storage::RequestCursor::decode(trimmed).map(Some)
 }
 
 fn normalize_request_search(q: Option<String>) -> Result<Option<String>, String> {
@@ -2102,6 +2132,7 @@ mod tests {
             max_duration_ms: None,
             limit: None,
             offset: None,
+            cursor: None,
         })
         .unwrap();
 

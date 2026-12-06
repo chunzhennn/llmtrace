@@ -696,7 +696,7 @@ async fn handle_websocket(
         {
             upstream_request
                 .headers_mut()
-                .insert(header_name, header_value);
+                .append(header_name, header_value);
         }
     }
     if let Some(host) = state.config.proxy.upstream_host.as_deref()
@@ -900,33 +900,81 @@ struct WsStats {
     captured_text_bytes: usize,
 }
 
-fn capture_ws_message(
+enum WsFrameKind<'a> {
+    Text(&'a str),
+    Binary(usize),
+    Ping(usize),
+    Pong(usize),
+    Close,
+    Frame,
+}
+
+trait WsFrameView {
+    fn frame_kind(&self) -> WsFrameKind<'_>;
+}
+
+impl WsFrameView for AxumWsMessage {
+    fn frame_kind(&self) -> WsFrameKind<'_> {
+        match self {
+            AxumWsMessage::Text(text) => WsFrameKind::Text(text.as_str()),
+            AxumWsMessage::Binary(bytes) => WsFrameKind::Binary(bytes.len()),
+            AxumWsMessage::Ping(bytes) => WsFrameKind::Ping(bytes.len()),
+            AxumWsMessage::Pong(bytes) => WsFrameKind::Pong(bytes.len()),
+            AxumWsMessage::Close(_) => WsFrameKind::Close,
+        }
+    }
+}
+
+impl WsFrameView for TungsteniteMessage {
+    fn frame_kind(&self) -> WsFrameKind<'_> {
+        match self {
+            TungsteniteMessage::Text(text) => WsFrameKind::Text(text.as_str()),
+            TungsteniteMessage::Binary(bytes) => WsFrameKind::Binary(bytes.len()),
+            TungsteniteMessage::Ping(bytes) => WsFrameKind::Ping(bytes.len()),
+            TungsteniteMessage::Pong(bytes) => WsFrameKind::Pong(bytes.len()),
+            TungsteniteMessage::Close(_) => WsFrameKind::Close,
+            TungsteniteMessage::Frame(_) => WsFrameKind::Frame,
+        }
+    }
+}
+
+fn capture_ws_frame(
     stats: &mut WsStats,
     direction: &str,
-    message: &AxumWsMessage,
+    message: &impl WsFrameView,
     capture_limit: usize,
 ) {
     if stats.frames.len() >= MAX_WEBSOCKET_CAPTURED_FRAMES {
         stats.frames_truncated = true;
         return;
     }
-    match message {
-        AxumWsMessage::Text(text) => {
-            capture_text_ws_frame(stats, direction, text.as_str(), capture_limit)
-        }
-        AxumWsMessage::Binary(bytes) => stats
+    match message.frame_kind() {
+        WsFrameKind::Text(text) => capture_text_ws_frame(stats, direction, text, capture_limit),
+        WsFrameKind::Binary(bytes) => stats
             .frames
-            .push(json!({"direction": direction, "type": "binary", "bytes": bytes.len()})),
-        AxumWsMessage::Ping(bytes) => stats
+            .push(json!({"direction": direction, "type": "binary", "bytes": bytes})),
+        WsFrameKind::Ping(bytes) => stats
             .frames
-            .push(json!({"direction": direction, "type": "ping", "bytes": bytes.len()})),
-        AxumWsMessage::Pong(bytes) => stats
+            .push(json!({"direction": direction, "type": "ping", "bytes": bytes})),
+        WsFrameKind::Pong(bytes) => stats
             .frames
-            .push(json!({"direction": direction, "type": "pong", "bytes": bytes.len()})),
-        AxumWsMessage::Close(_) => stats
+            .push(json!({"direction": direction, "type": "pong", "bytes": bytes})),
+        WsFrameKind::Close => stats
             .frames
             .push(json!({"direction": direction, "type": "close"})),
+        WsFrameKind::Frame => stats
+            .frames
+            .push(json!({"direction": direction, "type": "frame"})),
     }
+}
+
+fn capture_ws_message(
+    stats: &mut WsStats,
+    direction: &str,
+    message: &AxumWsMessage,
+    capture_limit: usize,
+) {
+    capture_ws_frame(stats, direction, message, capture_limit);
 }
 
 fn capture_tungstenite_message(
@@ -935,30 +983,7 @@ fn capture_tungstenite_message(
     message: &TungsteniteMessage,
     capture_limit: usize,
 ) {
-    if stats.frames.len() >= MAX_WEBSOCKET_CAPTURED_FRAMES {
-        stats.frames_truncated = true;
-        return;
-    }
-    match message {
-        TungsteniteMessage::Text(text) => {
-            capture_text_ws_frame(stats, direction, text.as_str(), capture_limit)
-        }
-        TungsteniteMessage::Binary(bytes) => stats
-            .frames
-            .push(json!({"direction": direction, "type": "binary", "bytes": bytes.len()})),
-        TungsteniteMessage::Ping(bytes) => stats
-            .frames
-            .push(json!({"direction": direction, "type": "ping", "bytes": bytes.len()})),
-        TungsteniteMessage::Pong(bytes) => stats
-            .frames
-            .push(json!({"direction": direction, "type": "pong", "bytes": bytes.len()})),
-        TungsteniteMessage::Close(_) => stats
-            .frames
-            .push(json!({"direction": direction, "type": "close"})),
-        TungsteniteMessage::Frame(_) => stats
-            .frames
-            .push(json!({"direction": direction, "type": "frame"})),
-    }
+    capture_ws_frame(stats, direction, message, capture_limit);
 }
 
 fn capture_text_ws_frame(stats: &mut WsStats, direction: &str, text: &str, capture_limit: usize) {
@@ -968,7 +993,7 @@ fn capture_text_ws_frame(stats: &mut WsStats, direction: &str, text: &str, captu
         return;
     }
 
-    let captured = utf8_prefix(text, remaining);
+    let captured = crate::util::truncate_utf8_prefix(text, remaining);
     let text_truncated = captured.len() < text.len();
     stats.captured_text_bytes = stats.captured_text_bytes.saturating_add(captured.len());
     stats.frames_truncated |= text_truncated;
@@ -982,18 +1007,6 @@ fn capture_text_ws_frame(stats: &mut WsStats, direction: &str, text: &str, captu
         object.insert("text_truncated".to_string(), json!(true));
     }
     stats.frames.push(frame);
-}
-
-fn utf8_prefix(value: &str, max_bytes: usize) -> &str {
-    if value.len() <= max_bytes {
-        return value;
-    }
-
-    let mut end = max_bytes;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    &value[..end]
 }
 
 fn websocket_response_body(frames: &[Value], limit: usize) -> (Vec<u8>, bool) {
@@ -1029,24 +1042,20 @@ fn tungstenite_to_axum(message: TungsteniteMessage) -> Option<AxumWsMessage> {
     }
 }
 
-fn ws_message_size(message: &AxumWsMessage) -> usize {
-    match message {
-        AxumWsMessage::Text(text) => text.len(),
-        AxumWsMessage::Binary(bytes) | AxumWsMessage::Ping(bytes) | AxumWsMessage::Pong(bytes) => {
-            bytes.len()
-        }
-        AxumWsMessage::Close(_) => 0,
+fn frame_byte_len(message: &impl WsFrameView) -> usize {
+    match message.frame_kind() {
+        WsFrameKind::Text(text) => text.len(),
+        WsFrameKind::Binary(len) | WsFrameKind::Ping(len) | WsFrameKind::Pong(len) => len,
+        WsFrameKind::Close | WsFrameKind::Frame => 0,
     }
 }
 
+fn ws_message_size(message: &AxumWsMessage) -> usize {
+    frame_byte_len(message)
+}
+
 fn tungstenite_message_size(message: &TungsteniteMessage) -> usize {
-    match message {
-        TungsteniteMessage::Text(text) => text.len(),
-        TungsteniteMessage::Binary(bytes)
-        | TungsteniteMessage::Ping(bytes)
-        | TungsteniteMessage::Pong(bytes) => bytes.len(),
-        TungsteniteMessage::Close(_) | TungsteniteMessage::Frame(_) => 0,
-    }
+    frame_byte_len(message)
 }
 
 fn push_body_capture(capture: &mut BodyCapture, chunk: &[u8], limit: usize) {

@@ -150,15 +150,7 @@ impl LoginThrottleKey {
 }
 
 fn truncate_utf8(value: &str, max_bytes: usize) -> String {
-    if value.len() <= max_bytes {
-        return value.to_string();
-    }
-
-    let mut end = max_bytes;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_string()
+    crate::util::truncate_utf8_string(value, max_bytes)
 }
 
 fn limited_until(locked_until: Option<Instant>, now: Instant) -> Option<Duration> {

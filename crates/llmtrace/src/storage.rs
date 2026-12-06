@@ -48,8 +48,8 @@ pub use query::{
     StructuredQuery, StructuredQueryError, run_structured_query, structured_query_schema,
 };
 pub use requests::{
-    RequestListFilters, get_request, list_requests, list_session_requests, recent_error_requests,
-    request_facets, slow_requests,
+    RequestCursor, RequestListFilters, get_request, get_request_bodies, list_requests,
+    list_session_requests, recent_error_requests, request_facets, slow_requests,
 };
 pub use retention::{
     RetentionPruneResult, retention_status, spawn_retention_pruner, storage_summary,
@@ -107,13 +107,7 @@ async fn readiness_check_with_timeout<F>(
 where
     F: Future<Output = anyhow::Result<()>>,
 {
-    match tokio::time::timeout(timeout_duration, future).await {
-        Ok(result) => result,
-        Err(_) => anyhow::bail!(
-            "readiness check timed out after {} ms",
-            timeout_duration.as_millis()
-        ),
-    }
+    crate::util::with_timeout("readiness check", timeout_duration, future).await
 }
 
 async fn begin_api_read_tx(pool: &PgPool) -> anyhow::Result<Transaction<'_, Postgres>> {

@@ -1,5 +1,6 @@
 import { api, type QueryParams } from '../client';
 import type {
+	RequestBodies,
 	RequestDetail,
 	RequestFacets,
 	RequestListResponse,
@@ -16,6 +17,10 @@ export function listRequests(
 
 export function getRequest(id: string, signal?: AbortSignal, includeBodies = false): Promise<RequestDetail> {
 	return api.get<RequestDetail>(`/requests/${id}`, { include_bodies: includeBodies }, signal);
+}
+
+export function getRequestBodies(id: string, signal?: AbortSignal): Promise<RequestBodies> {
+	return api.get<RequestBodies>(`/requests/${id}/bodies`, undefined, signal);
 }
 
 export function requestFacets(

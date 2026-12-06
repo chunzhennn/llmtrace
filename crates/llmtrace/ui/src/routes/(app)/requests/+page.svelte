@@ -1,5 +1,7 @@
 <script lang="ts">
 	import DownloadIcon from '@lucide/svelte/icons/download';
+	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
+	import { onMount } from 'svelte';
 	import { requestKindLabel } from '$lib/utils/format';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
@@ -18,8 +20,25 @@
 	import type { QueryParams } from '$lib/api/client';
 
 	const DEFAULT_LIMIT = 50;
+	const AUTO_REFRESH_MS = 15_000;
 
 	let exporting = $state(false);
+	let autoRefresh = $state(false);
+
+	interface QuickChip {
+		id: string;
+		label: string;
+		param: string;
+		value: string;
+	}
+
+	const quickChips: QuickChip[] = [
+		{ id: 'errors', label: 'Errors', param: 'has_error', value: 'true' },
+		{ id: '5xx', label: '5xx', param: 'status_class', value: '5xx' },
+		{ id: '4xx', label: '4xx', param: 'status_class', value: '4xx' },
+		{ id: 'slow', label: 'Slow (>2s)', param: 'min_duration_ms', value: '2000' },
+		{ id: 'stream', label: 'Streaming', param: 'request_kind', value: 'http_stream' }
+	];
 
 	function currentListParams(): QueryParams {
 		const sp = page.url.searchParams;
@@ -60,7 +79,16 @@
 	});
 
 	$effect(() => {
-		if (!facets.loaded && !facets.loading) facets.load();
+		if (!autoRefresh) return;
+		const timer = setInterval(() => {
+			if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+			void list.load();
+		}, AUTO_REFRESH_MS);
+		return () => clearInterval(timer);
+	});
+
+	onMount(() => {
+		void facets.load();
 	});
 
 	const activeFilterCount = $derived(
@@ -73,6 +101,18 @@
 
 	function resetFilters() {
 		goto(`${base}/requests`, { noScroll: true });
+	}
+
+	function toggleQuickChip(chip: QuickChip) {
+		const params = new URLSearchParams(page.url.searchParams);
+		if (params.get(chip.param) === chip.value) {
+			params.delete(chip.param);
+		} else {
+			params.set(chip.param, chip.value);
+		}
+		params.delete('offset');
+		const qs = params.toString();
+		goto(`${base}/requests${qs ? `?${qs}` : ''}`, { keepFocus: true, noScroll: true });
 	}
 
 	function setOffset(offset: number) {
@@ -105,19 +145,44 @@
 		{ label: 'Duration', align: 'right' },
 		{ label: 'Size', align: 'right' }
 	];
-
 </script>
 
 <svelte:head><title>Requests · llmtrace</title></svelte:head>
 
 <PageHeader title="Requests" description="Explore captured proxy requests with filters, facets, and export.">
 	{#snippet actions()}
+		<button type="button" class="btn" class:btn-primary={autoRefresh} onclick={() => (autoRefresh = !autoRefresh)} title="Toggle 15s live auto-refresh">
+			<RefreshCwIcon size={15} class={autoRefresh ? 'animate-spin' : ''} />
+			{autoRefresh ? 'Live (15s)' : 'Auto-refresh'}
+		</button>
+		<button type="button" class="btn" onclick={() => list.load()} disabled={list.loading}>
+			<RefreshCwIcon size={15} />
+			Refresh
+		</button>
 		<button type="button" class="btn" onclick={runExport} disabled={exporting}>
 			<DownloadIcon size={16} />
 			{exporting ? 'Exporting…' : 'Export page (JSONL)'}
 		</button>
 	{/snippet}
 </PageHeader>
+
+<div class="mb-3 flex flex-wrap items-center gap-1.5" role="group" aria-label="Quick filters">
+	<span class="text-fg-muted mr-1 text-xs">Quick filters:</span>
+	{#each quickChips as chip (chip.id)}
+		{@const active = page.url.searchParams.get(chip.param) === chip.value}
+		<button
+			type="button"
+			class="btn btn-sm"
+			class:btn-primary={active}
+			onclick={() => toggleQuickChip(chip)}
+		>
+			{chip.label}
+		</button>
+	{/each}
+	{#if activeFilterCount > 0}
+		<button type="button" class="btn btn-sm btn-ghost text-xs" onclick={resetFilters}>Clear all</button>
+	{/if}
+</div>
 
 {#key page.url.search}
 	<RequestFilters

@@ -68,17 +68,7 @@ fn bearer_token_authorized(headers: &HeaderMap, expected_token: &str) -> bool {
     let Some(token) = header.strip_prefix("Bearer ") else {
         return false;
     };
-    constant_time_eq(token.as_bytes(), expected_token.as_bytes())
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    let max_len = left.len().max(right.len());
-    let mut diff = left.len() ^ right.len();
-    for index in 0..max_len {
-        diff |= left.get(index).copied().unwrap_or(0) as usize
-            ^ right.get(index).copied().unwrap_or(0) as usize;
-    }
-    diff == 0
+    crate::util::constant_time_eq(token.as_bytes(), expected_token.as_bytes())
 }
 
 fn metrics_unauthorized_response() -> Response {

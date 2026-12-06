@@ -14,6 +14,7 @@ export function opNeedsValue(op: QueryOp): boolean {
 /** Which HTML input to render for a given filter_kind + operator. */
 export function valueInputKind(filterKind: string | null, op: QueryOp): ValueInputKind {
 	if (!opNeedsValue(op)) return 'none';
+	if (op === 'in' || op === 'not_in') return 'text';
 	switch (filterKind) {
 		case 'int':
 			return 'int';
@@ -40,7 +41,28 @@ export function isRfc3339Timestamp(value: string): boolean {
 }
 
 /** Coerce a raw string input into the JSON value the API expects for filterKind. */
-export function coerceFilterValue(filterKind: string | null, raw: string): CoerceResult {
+export function coerceFilterValue(
+	filterKind: string | null,
+	raw: string,
+	op?: QueryOp
+): CoerceResult {
+	if (op === 'in' || op === 'not_in') {
+		const parts = raw
+			.split(',')
+			.map((p) => p.trim())
+			.filter((p) => p.length > 0);
+		if (parts.length === 0) {
+			return { ok: false, error: 'Enter at least one comma-separated value' };
+		}
+		const values: unknown[] = [];
+		for (const part of parts) {
+			const coerced = coerceFilterValue(filterKind, part);
+			if (!coerced.ok) return coerced;
+			values.push(coerced.value);
+		}
+		return { ok: true, value: values };
+	}
+
 	switch (filterKind) {
 		case 'int': {
 			if (raw.trim() === '') return { ok: false, error: 'Enter an integer' };

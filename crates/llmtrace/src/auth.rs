@@ -17,12 +17,10 @@ use rand::RngCore;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use sqlx::Row;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration as StdDuration;
-use subtle::ConstantTimeEq;
 use url::Url;
 
 use crate::config::{AuthConfig, LocalAdminConfig, OAuthConfig};
@@ -682,9 +680,7 @@ async fn verify_local_admin_credentials_blocking(
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    // Compare fixed-size digests: subtle's slice comparison otherwise returns
-    // early on unequal lengths. Password hashing still uses Argon2 above.
-    bool::from(Sha256::digest(left).ct_eq(&Sha256::digest(right)))
+    crate::util::constant_time_eq(left, right)
 }
 
 async fn create_session(
@@ -767,13 +763,7 @@ async fn oauth_timeout_with_duration<T, F>(
 where
     F: Future<Output = anyhow::Result<T>>,
 {
-    match tokio::time::timeout(timeout_duration, future).await {
-        Ok(result) => result,
-        Err(_) => anyhow::bail!(
-            "{operation} timed out after {} ms",
-            timeout_duration.as_millis()
-        ),
-    }
+    crate::util::with_timeout(operation, timeout_duration, future).await
 }
 
 async fn auth_db_timeout_with_duration<T, F>(
@@ -784,13 +774,7 @@ async fn auth_db_timeout_with_duration<T, F>(
 where
     F: Future<Output = anyhow::Result<T>>,
 {
-    match tokio::time::timeout(timeout_duration, future).await {
-        Ok(result) => result,
-        Err(_) => anyhow::bail!(
-            "{operation} timed out after {} ms",
-            timeout_duration.as_millis()
-        ),
-    }
+    crate::util::with_timeout(operation, timeout_duration, future).await
 }
 
 fn login_payload_size_error(payload: &LoginRequest) -> Option<&'static str> {
@@ -826,15 +810,7 @@ fn validate_identity_field(field: &str, value: &str) -> anyhow::Result<()> {
 }
 
 fn truncate_utf8(value: &str, max_bytes: usize) -> String {
-    if value.len() <= max_bytes {
-        return value.to_string();
-    }
-
-    let mut end = max_bytes;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_string()
+    crate::util::truncate_utf8_string(value, max_bytes)
 }
 
 fn session_cookie(headers: &HeaderMap) -> Option<String> {
@@ -889,9 +865,20 @@ fn same_origin_request_allowed(public_url: &str, method: &Method, headers: &Head
         return origin_matches_public_url(public_url, origin);
     }
 
-    header_to_str(headers, header::REFERER)
-        .map(|referer| origin_matches_public_url(public_url, referer))
-        .unwrap_or(true)
+    if let Some(referer) = header_to_str(headers, header::REFERER) {
+        return origin_matches_public_url(public_url, referer);
+    }
+
+    if let Some(fetch_site) = headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+    {
+        return fetch_site.eq_ignore_ascii_case("same-origin")
+            || fetch_site.eq_ignore_ascii_case("none");
+    }
+
+    true
 }
 
 fn safe_method(method: &Method) -> bool {
@@ -1484,6 +1471,39 @@ mod tests {
             PUBLIC_URL,
             &Method::POST,
             &headers
+        ));
+    }
+
+    #[test]
+    fn same_origin_check_rejects_cross_site_sec_fetch_site_when_origin_and_referer_absent() {
+        let headers = headers_with(
+            axum::http::header::HeaderName::from_static("sec-fetch-site"),
+            "cross-site",
+        );
+        assert!(!same_origin_request_allowed(
+            PUBLIC_URL,
+            &Method::POST,
+            &headers
+        ));
+
+        let same_site = headers_with(
+            axum::http::header::HeaderName::from_static("sec-fetch-site"),
+            "same-site",
+        );
+        assert!(!same_origin_request_allowed(
+            PUBLIC_URL,
+            &Method::POST,
+            &same_site
+        ));
+
+        let same_origin = headers_with(
+            axum::http::header::HeaderName::from_static("sec-fetch-site"),
+            "same-origin",
+        );
+        assert!(same_origin_request_allowed(
+            PUBLIC_URL,
+            &Method::POST,
+            &same_origin
         ));
     }
 
