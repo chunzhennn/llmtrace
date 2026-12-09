@@ -10,6 +10,7 @@ mod pricing;
 mod proxy;
 mod redaction;
 mod routing;
+mod session_stitch;
 mod state;
 mod storage;
 mod trace;
@@ -55,6 +56,9 @@ struct Args {
 
     #[arg(long)]
     migrate_only: bool,
+
+    #[arg(long, conflicts_with_all = ["check_config", "migrate_only"])]
+    backfill_sessions: bool,
 }
 
 #[tokio::main]
@@ -83,6 +87,20 @@ async fn main() -> anyhow::Result<()> {
 
     if args.migrate_only {
         tracing::info!("migrations completed");
+        return Ok(());
+    }
+
+    if args.backfill_sessions {
+        let summary = storage::backfill_sessions(&pool, &config.archive).await?;
+        tracing::info!(
+            scanned = summary.scanned,
+            explicit_linked = summary.explicit_linked,
+            inferred_linked = summary.inferred_linked,
+            merged_into_existing = summary.merged_into_existing,
+            orphaned_sessions_deleted = summary.orphaned_sessions_deleted,
+            errors = summary.errors,
+            "session backfill completed"
+        );
         return Ok(());
     }
 
@@ -330,6 +348,25 @@ mod tests {
             .to_string();
 
         assert!(error.contains("cannot be used with"));
+    }
+
+    #[test]
+    fn args_parse_backfill_sessions_mode() {
+        let args = Args::try_parse_from(["llmtrace", "--backfill-sessions"]).unwrap();
+
+        assert!(args.backfill_sessions);
+        assert!(!args.check_config);
+        assert!(!args.migrate_only);
+    }
+
+    #[test]
+    fn args_reject_backfill_sessions_with_check_config_or_migrate_only() {
+        for flag in ["--check-config", "--migrate-only"] {
+            let error = Args::try_parse_from(["llmtrace", "--backfill-sessions", flag])
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("cannot be used with"));
+        }
     }
 
     #[test]

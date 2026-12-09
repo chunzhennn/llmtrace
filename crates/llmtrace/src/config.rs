@@ -171,6 +171,7 @@ pub struct ArchiveConfig {
     pub filesystem_root: PathBuf,
     pub segment_uncompressed_bytes: usize,
     pub compression_level: i32,
+    pub compact_sessions: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1267,6 +1268,7 @@ fn apply_env_overrides(
         "LLMTRACE_OAUTH_ENABLED" => config.auth.oauth.enabled,
         "LLMTRACE_OAUTH_REQUIRE_EMAIL_VERIFIED" => config.auth.oauth.require_email_verified,
         "LLMTRACE_STORE_HEADER_HASH" => config.redaction.store_header_hash,
+        "LLMTRACE_ARCHIVE_COMPACT_SESSIONS" => config.archive.compact_sessions,
     );
     set_env!(parse_csv_env;
         "LLMTRACE_ALLOW_UPSTREAMS" => config.proxy.allow_upstreams,
@@ -1644,6 +1646,7 @@ impl Default for ArchiveConfig {
             filesystem_root: PathBuf::from("spool/archive"),
             segment_uncompressed_bytes: 32 * 1024 * 1024,
             compression_level: 1,
+            compact_sessions: true,
         }
     }
 }
@@ -2106,6 +2109,7 @@ mod tests {
                 "LLMTRACE_ARCHIVE_FILESYSTEM_ROOT" => Some("/var/lib/llmtrace/archive"),
                 "LLMTRACE_ARCHIVE_SEGMENT_UNCOMPRESSED_BYTES" => Some("8388608"),
                 "LLMTRACE_ARCHIVE_COMPRESSION_LEVEL" => Some("2"),
+                "LLMTRACE_ARCHIVE_COMPACT_SESSIONS" => Some("false"),
                 _ => None,
             }
             .map(str::to_string)
@@ -2155,6 +2159,7 @@ mod tests {
         );
         assert_eq!(config.archive.segment_uncompressed_bytes, 8_388_608);
         assert_eq!(config.archive.compression_level, 2);
+        assert!(!config.archive.compact_sessions);
     }
 
     #[test]

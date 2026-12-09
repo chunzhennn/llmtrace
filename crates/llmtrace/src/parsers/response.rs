@@ -21,6 +21,7 @@ pub struct ResponseDetails {
     pub tool_calls_truncated: bool,
     pub error: Option<String>,
     pub model: Option<String>,
+    pub response_id: Option<String>,
     pub text: String,
     /// Exclusive byte offset of the first SSE event carrying generated output.
     pub first_output_offset: Option<usize>,
@@ -102,6 +103,16 @@ struct ResponseParser {
 
 impl ResponseParser {
     fn observe(&mut self, value: &Value) {
+        if self.details.response_id.is_none()
+            && self.kind == RequestKind::OpenAiResponses
+            && let Some(id) = value
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        {
+            self.details.response_id = Some(id.to_string());
+        }
         if let Some(model) = value.get("model").and_then(Value::as_str) {
             self.details.model = Some(model.to_string());
         }

@@ -43,6 +43,76 @@ fn archive_frame_round_trips_body() {
 }
 
 #[test]
+fn ldm_packed_multi_turn_segment_round_trips_and_beats_per_turn_compression() {
+    // Build a realistic 6-turn growing conversation with ~256 KiB of incompressible
+    // pseudo-random ASCII history repeated verbatim across every turn so Zstd LDM's
+    // 16 MiB window deduplicates cross-turn prefixes far better than per-turn zstd.
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut base_prompt = String::with_capacity(262_144);
+    for _ in 0..262_144 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        base_prompt.push((b'!' + (state % 90) as u8) as char);
+    }
+    let mut single_compressed_total = 0usize;
+    let mut prepared = Vec::new();
+    let mut expected_bodies = Vec::new();
+    let mut history = base_prompt;
+
+    for turn in 0..6 {
+        history.push_str(&format!(
+            "\nTurn {turn} user prompt and assistant response payload #{turn}."
+        ));
+        let body = history.as_bytes().to_vec();
+        let trace_id = Uuid::new_v4();
+        let rec = prepare_archive_record(
+            trace_id,
+            PayloadDirection::RequestBody,
+            Some("application/json".into()),
+            &body,
+        )
+        .unwrap();
+        let single_seg = prepare_archive_segment(
+            vec![
+                prepare_archive_record(
+                    trace_id,
+                    PayloadDirection::RequestBody,
+                    Some("application/json".into()),
+                    &body,
+                )
+                .unwrap(),
+            ],
+            1,
+        )
+        .unwrap();
+        single_compressed_total += single_seg.compressed.len();
+        prepared.push(rec);
+        expected_bodies.push(body);
+    }
+
+    let packed = pack_records_with_ldm(prepared, 1).unwrap();
+    assert_eq!(packed.writes.len(), expected_bodies.len());
+    assert!(
+        packed.compressed.len() < single_compressed_total / 2,
+        "LDM packed segment ({}) should be less than half of per-turn total ({})",
+        packed.compressed.len(),
+        single_compressed_total
+    );
+
+    let decompressed = decompress_with_limit(
+        &packed.compressed,
+        archive_decode_limit(packed.uncompressed_bytes).unwrap(),
+    )
+    .unwrap();
+    for (write, expected) in packed.writes.iter().zip(expected_bodies.iter()) {
+        let decoded = decode_archive_frame_body(&decompressed, write.uncompressed_offset).unwrap();
+        assert_eq!(&decoded, expected);
+        assert_eq!(sha256_hex(&decoded), write.body_sha256);
+    }
+}
+
+#[test]
 fn archive_file_path_rejects_unsafe_keys() {
     let root = Path::new("spool/archive");
 

@@ -1,11 +1,12 @@
 use super::{
-    BuiltTrace, QueuedTrace, build_priced_trace,
+    QueuedTrace, build_priced_prepared_trace,
     journal::{Claim, Full, Journal},
     memory::MemoryBudget,
+    stitch_and_finalize,
 };
 use crate::{
     config::ArchiveConfig, metrics::RuntimeMetrics, plugins::PluginManager, pricing::PriceTable,
-    storage,
+    session_stitch::SessionStitcher, storage,
 };
 use sqlx::PgPool;
 use std::{sync::Arc, time::Duration};
@@ -24,6 +25,7 @@ pub(super) struct Context {
     pub memory: Arc<MemoryBudget>,
     pub metrics: RuntimeMetrics,
     pub journal: Arc<Journal>,
+    pub stitcher: Arc<SessionStitcher>,
 }
 
 pub(super) async fn run(
@@ -128,26 +130,41 @@ async fn process_inner(context: &Context, claim: &Claim) -> anyhow::Result<()> {
                 return Ok(());
             }
         };
-        let built: BuiltTrace = build_priced_trace(
+        let prepared = build_priced_prepared_trace(
             event,
             context.plugins.clone(),
             &context.pricing,
             &context.metrics,
         )
         .await?;
-        if let Err(error) = storage::insert_journaled_trace(
+        let _scope_guard = context.stitcher.lock_scope(&prepared.scope_hash).await;
+        let (trace, messages, user_id, user_name, stitch_write) =
+            stitch_and_finalize(&context.pool, &context.stitcher, prepared).await;
+        match storage::insert_journaled_trace_with_stitch(
             &context.pool,
             &context.archive,
-            built.0,
-            built.1,
-            built.2,
-            built.3,
+            trace,
+            messages,
+            user_id,
+            user_name,
             context.journal.id,
+            stitch_write.as_ref(),
         )
         .await
         {
-            context.metrics.trace_persist_failed();
-            return Err(error);
+            Ok(committed) => {
+                if let (Some((session_id, session_key)), Some(write)) =
+                    (committed, stitch_write.as_ref())
+                {
+                    context
+                        .stitcher
+                        .record_committed(write, session_id, &session_key);
+                }
+            }
+            Err(error) => {
+                context.metrics.trace_persist_failed();
+                return Err(error);
+            }
         }
     }
     let journal = context.journal.clone();

@@ -94,6 +94,20 @@ pub(super) async fn maintain_archive(
             break;
         }
     }
+    if archive.compact_sessions && Instant::now() < deadline {
+        match compact_session_archives(pool, archive, deadline).await {
+            Ok(compacted) if compacted > 0 => {
+                tracing::info!(
+                    compacted_segments = compacted,
+                    "session archive compaction completed"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "session archive compaction failed; will retry");
+            }
+        }
+    }
     Ok(deleted)
 }
 

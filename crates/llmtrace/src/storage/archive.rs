@@ -23,9 +23,9 @@ impl PayloadDirection {
 pub(super) struct ArchiveRecordWrite {
     direction: PayloadDirection,
     content_type: Option<String>,
-    uncompressed_offset: i64,
+    pub(super) uncompressed_offset: i64,
     uncompressed_len: i64,
-    body_sha256: String,
+    pub(super) body_sha256: String,
 }
 
 #[cfg(test)]
@@ -38,6 +38,23 @@ pub(super) fn compress_with_level(data: &[u8], level: i32) -> anyhow::Result<Vec
         return Ok(Vec::new());
     }
     Ok(zstd::stream::encode_all(data, level)?)
+}
+
+/// Compresses a packed multi-turn session archive segment with Zstd Long Distance
+/// Matching (LDM) and a 16 MiB window so repeated conversation prefixes across
+/// turns compress down to near-delta size while remaining readable by standard
+/// zstd decoders.
+pub(super) fn compress_with_ldm(data: &[u8], level: i32) -> anyhow::Result<Vec<u8>> {
+    use std::io::Write;
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), level)?;
+    encoder.set_pledged_src_size(Some(data.len() as u64))?;
+    encoder.window_log(24)?;
+    encoder.long_distance_matching(true)?;
+    encoder.write_all(data)?;
+    Ok(encoder.finish()?)
 }
 
 pub fn decompress_with_limit(data: &[u8], limit: usize) -> anyhow::Result<Vec<u8>> {
@@ -97,10 +114,10 @@ pub(super) async fn prepare_trace_payloads(
 }
 
 pub(super) struct PreparedArchiveSegment {
-    compressed: Vec<u8>,
+    pub(super) compressed: Vec<u8>,
     checksum: String,
-    uncompressed_bytes: i64,
-    writes: Vec<ArchiveRecordWrite>,
+    pub(super) uncompressed_bytes: i64,
+    pub(super) writes: Vec<ArchiveRecordWrite>,
 }
 
 pub(super) fn prepare_archive_segment(
@@ -575,4 +592,420 @@ pub(super) fn usize_to_i64_checked(value: usize, label: &str) -> anyhow::Result<
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     crate::redaction::sha256_hex(bytes)
+}
+
+const COMPACT_TARGET_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+const COMPACT_MAX_SESSIONS_PER_PASS: i64 = 8;
+
+pub(super) fn pack_records_with_ldm(
+    records: Vec<PreparedArchiveRecord>,
+    level: i32,
+) -> anyhow::Result<PreparedArchiveSegment> {
+    let mut buffer = Vec::new();
+    let mut writes = Vec::with_capacity(records.len());
+    for record in records {
+        let offset = usize_to_i64_checked(buffer.len(), "archive segment offset")?;
+        if buffer.is_empty() {
+            buffer = record.frame;
+        } else {
+            buffer.extend_from_slice(&record.frame);
+        }
+        writes.push(ArchiveRecordWrite {
+            direction: record.direction,
+            content_type: record.content_type,
+            uncompressed_offset: offset,
+            uncompressed_len: record.uncompressed_len,
+            body_sha256: record.body_sha256,
+        });
+    }
+    let uncompressed_bytes = usize_to_i64_checked(buffer.len(), "archive segment size")?;
+    let compressed = compress_with_ldm(&buffer, level)?;
+    let checksum = sha256_hex(&compressed);
+    Ok(PreparedArchiveSegment {
+        compressed,
+        checksum,
+        uncompressed_bytes,
+        writes,
+    })
+}
+
+#[derive(sqlx::FromRow)]
+struct CompactSourceSegment {
+    id: Uuid,
+    uncompressed_bytes: i64,
+    storage_backend: String,
+    storage_key: String,
+    checksum_sha256: String,
+    compressed_payload: Option<Vec<u8>>,
+}
+
+#[derive(sqlx::FromRow)]
+struct CompactSourceRecord {
+    id: Uuid,
+    trace_id: Uuid,
+    segment_id: Uuid,
+    direction: String,
+    content_type: Option<String>,
+    uncompressed_offset: i64,
+    uncompressed_len: i64,
+    body_sha256: String,
+}
+
+struct CompactedChunk {
+    source_segment_ids: Vec<Uuid>,
+    expected_record_ids: Vec<Uuid>,
+    packed_segment: PreparedArchiveSegment,
+    repointed_records: Vec<(Uuid, i64, i64)>,
+}
+
+/// Compacts quiet sessions' small per-request archive segments into packed
+/// multi-record Zstd-LDM segments (up to ~16 MiB uncompressed), atomically
+/// repointing `payload_archive_records` and deleting superseded segments (which
+/// triggers `queue_deleted_archive_file` for post-commit file cleanup).
+pub(super) async fn compact_session_archives(
+    pool: &PgPool,
+    archive: &ArchiveConfig,
+    deadline: std::time::Instant,
+) -> anyhow::Result<u64> {
+    if !archive.compact_sessions {
+        return Ok(0);
+    }
+    let target_bytes = archive
+        .segment_uncompressed_bytes
+        .clamp(1024, COMPACT_TARGET_UNCOMPRESSED_BYTES);
+    let candidate_max_bytes = i64::try_from(target_bytes / 2).unwrap_or(i64::MAX);
+
+    let session_ids: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT session_id
+        FROM payload_archive_segments
+        WHERE session_id IS NOT NULL
+          AND sealed = true
+          AND uncompressed_bytes <= $1
+          AND updated_at <= now() - interval '2 minutes'
+        GROUP BY session_id
+        HAVING COUNT(*) >= 2
+        ORDER BY MIN(created_at) ASC
+        LIMIT $2
+        "#,
+    )
+    .bind(candidate_max_bytes)
+    .bind(COMPACT_MAX_SESSIONS_PER_PASS)
+    .fetch_all(pool)
+    .await?;
+
+    let mut compacted_segments = 0u64;
+    for session_id in session_ids {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        match compact_one_session(
+            pool,
+            archive,
+            session_id,
+            target_bytes,
+            candidate_max_bytes,
+            deadline,
+        )
+        .await
+        {
+            Ok(count) => compacted_segments += count,
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "session archive compaction failed; will retry");
+            }
+        }
+    }
+    Ok(compacted_segments)
+}
+
+async fn compact_one_session(
+    pool: &PgPool,
+    archive: &ArchiveConfig,
+    session_id: Uuid,
+    target_bytes: usize,
+    candidate_max_bytes: i64,
+    deadline: std::time::Instant,
+) -> anyhow::Result<u64> {
+    let segments = sqlx::query_as::<_, CompactSourceSegment>(
+        r#"
+        SELECT s.id, s.uncompressed_bytes, s.storage_backend, s.storage_key,
+               s.checksum_sha256, b.compressed_payload
+        FROM payload_archive_segments s
+        LEFT JOIN payload_archive_segment_blobs b ON b.segment_id = s.id
+        WHERE s.session_id = $1
+          AND s.sealed = true
+          AND s.uncompressed_bytes <= $2
+          AND s.updated_at <= now() - interval '2 minutes'
+        ORDER BY s.segment_index ASC, s.id ASC
+        "#,
+    )
+    .bind(session_id)
+    .bind(candidate_max_bytes)
+    .fetch_all(pool)
+    .await?;
+
+    if segments.len() < 2 {
+        return Ok(0);
+    }
+
+    let segment_ids: Vec<Uuid> = segments.iter().map(|s| s.id).collect();
+    let records = sqlx::query_as::<_, CompactSourceRecord>(
+        r#"
+        SELECT r.id, r.trace_id, r.segment_id, r.direction, r.content_type,
+               r.uncompressed_offset, r.uncompressed_len, r.body_sha256
+        FROM payload_archive_records r
+        JOIN payload_archive_segments s ON s.id = r.segment_id
+        WHERE r.segment_id = ANY($1)
+        ORDER BY s.segment_index ASC, r.record_index ASC, r.id ASC
+        "#,
+    )
+    .bind(&segment_ids)
+    .fetch_all(pool)
+    .await?;
+
+    let mut records_by_segment: std::collections::HashMap<Uuid, Vec<CompactSourceRecord>> =
+        std::collections::HashMap::new();
+    for record in records {
+        records_by_segment
+            .entry(record.segment_id)
+            .or_default()
+            .push(record);
+    }
+
+    // Partition consecutive segments into <= target_bytes chunks with >= 2 segments each.
+    let mut chunks: Vec<(Vec<CompactSourceSegment>, Vec<CompactSourceRecord>)> = Vec::new();
+    let mut cur_segs = Vec::new();
+    let mut cur_recs = Vec::new();
+    let mut cur_bytes = 0usize;
+
+    for seg in segments {
+        let seg_bytes = usize::try_from(seg.uncompressed_bytes.max(0)).unwrap_or(usize::MAX);
+        let seg_recs = records_by_segment.remove(&seg.id).unwrap_or_default();
+        if seg_recs.is_empty() {
+            continue;
+        }
+        if !cur_segs.is_empty() && cur_bytes.saturating_add(seg_bytes) > target_bytes {
+            if cur_segs.len() >= 2 {
+                chunks.push((std::mem::take(&mut cur_segs), std::mem::take(&mut cur_recs)));
+            } else {
+                cur_segs.clear();
+                cur_recs.clear();
+            }
+            cur_bytes = 0;
+        }
+        cur_bytes = cur_bytes.saturating_add(seg_bytes);
+        cur_segs.push(seg);
+        cur_recs.extend(seg_recs);
+    }
+    if cur_segs.len() >= 2 {
+        chunks.push((cur_segs, cur_recs));
+    }
+
+    let mut compacted = 0u64;
+    for (chunk_segs, chunk_recs) in chunks {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        let archive_clone = archive.clone();
+        let built = tokio::task::spawn_blocking(move || {
+            build_compacted_chunk(&archive_clone, chunk_segs, chunk_recs)
+        })
+        .await??;
+
+        let replaced = commit_compacted_chunk(pool, archive, session_id, built).await?;
+        compacted += replaced;
+    }
+
+    Ok(compacted)
+}
+
+fn build_compacted_chunk(
+    archive: &ArchiveConfig,
+    segments: Vec<CompactSourceSegment>,
+    records: Vec<CompactSourceRecord>,
+) -> anyhow::Result<CompactedChunk> {
+    let mut decoded_segments: std::collections::HashMap<Uuid, Vec<u8>> =
+        std::collections::HashMap::with_capacity(segments.len());
+    let source_segment_ids: Vec<Uuid> = segments.iter().map(|s| s.id).collect();
+
+    for segment in segments {
+        let compressed = match segment.storage_backend.as_str() {
+            "filesystem" => read_archive_file(&archive.filesystem_root, &segment.storage_key)?,
+            "postgres" => segment
+                .compressed_payload
+                .context("archive blob is missing during compaction")?,
+            other => anyhow::bail!("unknown archive storage backend {other:?}"),
+        };
+        anyhow::ensure!(
+            sha256_hex(&compressed) == segment.checksum_sha256,
+            "archive checksum mismatch during compaction"
+        );
+        let raw = decompress_with_limit(
+            &compressed,
+            archive_decode_limit(segment.uncompressed_bytes)?,
+        )?;
+        decoded_segments.insert(segment.id, raw);
+    }
+
+    let mut prepared_records = Vec::with_capacity(records.len());
+    let mut expected_record_ids = Vec::with_capacity(records.len());
+    for record in &records {
+        let raw = decoded_segments
+            .get(&record.segment_id)
+            .context("missing decoded source segment")?;
+        let body = decode_archive_frame_body(raw, record.uncompressed_offset)?;
+        anyhow::ensure!(
+            body.len() as i64 == record.uncompressed_len,
+            "archive body length mismatch during compaction"
+        );
+        anyhow::ensure!(
+            sha256_hex(&body) == record.body_sha256,
+            "archive body checksum mismatch during compaction"
+        );
+        let direction = match record.direction.as_str() {
+            ARCHIVE_DIRECTION_REQUEST_BODY => PayloadDirection::RequestBody,
+            ARCHIVE_DIRECTION_RESPONSE_BODY => PayloadDirection::ResponseBody,
+            other => anyhow::bail!("unknown archive record direction {other:?}"),
+        };
+        prepared_records.push(prepare_archive_record(
+            record.trace_id,
+            direction,
+            record.content_type.clone(),
+            &body,
+        )?);
+        expected_record_ids.push(record.id);
+    }
+
+    let packed_segment = pack_records_with_ldm(prepared_records, archive.compression_level)?;
+    let mut repointed_records = Vec::with_capacity(expected_record_ids.len());
+    for (index, (record_id, write)) in expected_record_ids
+        .iter()
+        .zip(packed_segment.writes.iter())
+        .enumerate()
+    {
+        let record_index = i64::try_from(index).context("compacted record index overflow")?;
+        repointed_records.push((*record_id, record_index, write.uncompressed_offset));
+    }
+
+    Ok(CompactedChunk {
+        source_segment_ids,
+        expected_record_ids,
+        packed_segment,
+        repointed_records,
+    })
+}
+
+async fn commit_compacted_chunk(
+    pool: &PgPool,
+    archive: &ArchiveConfig,
+    session_id: Uuid,
+    chunk: CompactedChunk,
+) -> anyhow::Result<u64> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(session_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+
+    // Ensure no source segment or record was deleted or altered while compressing outside the lock.
+    let current_record_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM payload_archive_records WHERE segment_id = ANY($1) ORDER BY id",
+    )
+    .bind(&chunk.source_segment_ids)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut expected_sorted = chunk.expected_record_ids.clone();
+    expected_sorted.sort_unstable();
+    if current_record_ids != expected_sorted {
+        tx.rollback().await?;
+        return Ok(0);
+    }
+
+    let new_segment_id = Uuid::new_v4();
+    let new_segment_index = next_archive_segment_index(&mut tx, Some(session_id)).await?;
+    let storage_key = archive_storage_key(Some(session_id), new_segment_id, new_segment_index);
+    let compressed_bytes = usize_to_i64_checked(
+        chunk.packed_segment.compressed.len(),
+        "archive compressed size",
+    )?;
+    let record_count = i64::try_from(chunk.packed_segment.writes.len())
+        .context("archive record count overflow")?;
+
+    upsert_archive_segment(
+        &mut tx,
+        new_segment_id,
+        Some(session_id),
+        new_segment_index,
+        chunk.packed_segment.uncompressed_bytes,
+        compressed_bytes,
+        record_count,
+        archive.compression_level,
+        archive.storage_backend.as_str(),
+        &storage_key,
+        &chunk.packed_segment.checksum,
+    )
+    .await?;
+
+    let (backend, key) = persist_archive_segment(
+        &mut tx,
+        archive,
+        new_segment_id,
+        &storage_key,
+        chunk.packed_segment.compressed,
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE payload_archive_segments SET storage_backend = $2, storage_key = $3 WHERE id = $1",
+    )
+    .bind(new_segment_id)
+    .bind(backend)
+    .bind(key)
+    .execute(&mut *tx)
+    .await?;
+    seal_archive_segment(&mut tx, new_segment_id).await?;
+
+    let mut rec_ids = Vec::with_capacity(chunk.repointed_records.len());
+    let mut rec_indices = Vec::with_capacity(chunk.repointed_records.len());
+    let mut rec_offsets = Vec::with_capacity(chunk.repointed_records.len());
+    for (id, idx, offset) in chunk.repointed_records {
+        rec_ids.push(id);
+        rec_indices.push(idx);
+        rec_offsets.push(offset);
+    }
+    sqlx::query(
+        r#"
+        UPDATE payload_archive_records AS r
+        SET segment_id = $1,
+            record_index = u.record_index,
+            uncompressed_offset = u.uncompressed_offset
+        FROM UNNEST($2::uuid[], $3::bigint[], $4::bigint[]) AS u(id, record_index, uncompressed_offset)
+        WHERE r.id = u.id
+        "#,
+    )
+    .bind(new_segment_id)
+    .bind(&rec_ids)
+    .bind(&rec_indices)
+    .bind(&rec_offsets)
+    .execute(&mut *tx)
+    .await?;
+
+    // Deleting the superseded segments triggers `queue_deleted_archive_file` for filesystem files
+    // and cascades `payload_archive_segment_blobs` rows for postgres blobs.
+    let removed = sqlx::query(
+        r#"
+        DELETE FROM payload_archive_segments
+        WHERE id = ANY($1)
+          AND NOT EXISTS (
+              SELECT 1 FROM payload_archive_records r WHERE r.segment_id = payload_archive_segments.id
+          )
+        "#,
+    )
+    .bind(&chunk.source_segment_ids)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    tx.commit().await?;
+    Ok(removed)
 }

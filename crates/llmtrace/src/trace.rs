@@ -14,6 +14,10 @@ use crate::metrics::{RuntimeMetrics, TraceQueueMetrics};
 use crate::parsers;
 use crate::plugins::{HookInput, PluginEffects, PluginManager};
 use crate::redaction;
+use crate::session_stitch::{
+    self, SESSION_INFERRED_TAG, SESSION_UNLINKED_TAG, SessionStitcher, StitchFingerprint,
+    StitchIndexWrite,
+};
 use crate::storage::{self, TraceRecord};
 use crate::types::{ParsedMessage, ToolCall};
 use crate::types::{PluginHook, RequestKind};
@@ -125,6 +129,19 @@ type BuiltTrace = (
     Option<String>,
 );
 
+pub(super) struct PreparedTrace {
+    pub trace: TraceRecord,
+    pub raw_messages: Vec<ParsedMessage>,
+    pub request_message_count: usize,
+    pub pre_populated_messages: usize,
+    pub user_id: Option<String>,
+    pub user_name: Option<String>,
+    pub scope_hash: session_stitch::Hash128,
+    pub has_explicit_session: bool,
+    pub identity_truncated: bool,
+    pub fingerprint: Option<StitchFingerprint>,
+}
+
 #[derive(Clone)]
 pub struct TraceRecorder {
     sender: mpsc::Sender<QueuedTrace>,
@@ -194,6 +211,7 @@ impl TraceRecorder {
             journal_enabled = journal.is_some(),
             "trace pipeline started"
         );
+        let stitcher = Arc::new(SessionStitcher::new());
         let handle = if let Some(journal) = &journal {
             tokio::spawn(durable::run(
                 durable::Context {
@@ -204,6 +222,7 @@ impl TraceRecorder {
                     memory: memory.clone(),
                     metrics: metrics.clone(),
                     journal: journal.clone(),
+                    stitcher,
                 },
                 receiver,
                 worker_count,
@@ -216,7 +235,9 @@ impl TraceRecorder {
                 pricing,
                 receiver,
                 worker_count,
+                queue_capacity,
                 metrics.clone(),
+                stitcher,
             ))
         };
         Ok((
@@ -275,6 +296,16 @@ impl TraceRecorder {
     }
 }
 
+fn event_credential_scope(event: &TraceEvent) -> Option<String> {
+    event
+        .credential_scope_hash
+        .as_ref()
+        .or(event.api_key_hash.as_ref())
+        .cloned()
+        .or_else(|| redaction::credential_scope_from_headers(&event.plugin_request_headers))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_dispatcher(
     pool: PgPool,
     plugins: Arc<PluginManager>,
@@ -282,82 +313,241 @@ async fn run_dispatcher(
     pricing: Arc<crate::pricing::PriceTable>,
     mut receiver: mpsc::Receiver<QueuedTrace>,
     worker_count: usize,
+    queue_capacity: usize,
     metrics: RuntimeMetrics,
+    stitcher: Arc<SessionStitcher>,
 ) {
+    let shard_count = worker_count.max(1);
+    let shard_capacity = (queue_capacity / shard_count).clamp(8, 256);
     let mut workers = JoinSet::new();
+    let mut shard_senders = Vec::with_capacity(shard_count);
 
-    while let Some(queued) = receiver.recv().await {
-        while workers.len() >= worker_count {
-            workers.join_next().await;
-        }
+    for _ in 0..shard_count {
+        let (tx, mut rx) = mpsc::channel::<QueuedTrace>(shard_capacity);
+        shard_senders.push(tx);
         let pool = pool.clone();
         let plugins = plugins.clone();
         let archive = archive.clone();
         let pricing = pricing.clone();
         let metrics = metrics.clone();
+        let stitcher = stitcher.clone();
         workers.spawn(async move {
-            process_trace(pool, plugins, archive, pricing, queued.event, metrics).await;
-            // Include queued AND actively processed traces in the budget.
-            drop(queued.reservation);
+            while let Some(queued) = rx.recv().await {
+                process_trace(
+                    &pool,
+                    plugins.clone(),
+                    &archive,
+                    &pricing,
+                    queued.event,
+                    &metrics,
+                    &stitcher,
+                )
+                .await;
+                // Include queued AND actively processed traces in the budget.
+                drop(queued.reservation);
+            }
         });
     }
 
+    while let Some(queued) = receiver.recv().await {
+        let cred_scope = event_credential_scope(&queued.event);
+        let scope_hash =
+            session_stitch::compute_scope_hash(&queued.event.upstream_url, cred_scope.as_deref());
+        let shard = session_stitch::scope_shard(&scope_hash, shard_senders.len());
+        if shard_senders[shard].send(queued).await.is_err() {
+            tracing::warn!(shard, "trace shard worker closed unexpectedly");
+        }
+    }
+
+    drop(shard_senders);
     while workers.join_next().await.is_some() {}
 }
 
 async fn process_trace(
-    pool: PgPool,
+    pool: &PgPool,
     plugins: Arc<PluginManager>,
-    archive: crate::config::ArchiveConfig,
-    pricing: Arc<crate::pricing::PriceTable>,
+    archive: &crate::config::ArchiveConfig,
+    pricing: &crate::pricing::PriceTable,
     event: TraceEvent,
-    metrics: RuntimeMetrics,
+    metrics: &RuntimeMetrics,
+    stitcher: &SessionStitcher,
 ) {
     let trace_id = event.id;
-    let built = build_priced_trace(event, plugins, &pricing, &metrics).await;
-    let (trace, messages, user_id, user_name) = match built {
-        Ok(built) => built,
+    let prepared = match build_priced_prepared_trace(event, plugins, pricing, metrics).await {
+        Ok(prepared) => prepared,
         Err(error) => {
             tracing::error!(%trace_id, %error, "failed to build trace");
             return;
         }
     };
-    if let Err(error) =
-        storage::insert_trace(&pool, &archive, trace, messages, user_id, user_name).await
+    let (trace, messages, user_id, user_name, stitch_write) =
+        stitch_and_finalize(pool, stitcher, prepared).await;
+    match storage::insert_trace_with_stitch(
+        pool,
+        archive,
+        trace,
+        messages,
+        user_id,
+        user_name,
+        stitch_write.as_ref(),
+    )
+    .await
     {
-        metrics.trace_persist_failed();
-        tracing::error!(%trace_id, %error, "failed to persist trace");
-    } else {
-        metrics.trace_persisted();
+        Ok(committed) => {
+            if let (Some((session_id, session_key)), Some(write)) =
+                (committed, stitch_write.as_ref())
+            {
+                stitcher.record_committed(write, session_id, &session_key);
+            }
+            metrics.trace_persisted();
+        }
+        Err(error) => {
+            metrics.trace_persist_failed();
+            tracing::error!(%trace_id, %error, "failed to persist trace");
+        }
     }
 }
 
-async fn build_priced_trace(
+pub(super) async fn build_priced_prepared_trace(
     event: TraceEvent,
     plugins: Arc<PluginManager>,
     pricing: &crate::pricing::PriceTable,
     metrics: &RuntimeMetrics,
-) -> anyhow::Result<BuiltTrace> {
-    let result = tokio::task::spawn_blocking(move || build_trace(event, &plugins))
+) -> anyhow::Result<PreparedTrace> {
+    let result = tokio::task::spawn_blocking(move || build_prepared_trace(event, &plugins))
         .await
         .map_err(anyhow::Error::from)
         .and_then(|result| result);
-    let (mut trace, messages, user_id, user_name) =
-        result.inspect_err(|_| metrics.trace_build_failed())?;
-    if trace.usage_complete {
-        trace.estimated_cost_microusd = trace
+    let mut prepared = result.inspect_err(|_| metrics.trace_build_failed())?;
+    if prepared.trace.usage_complete {
+        prepared.trace.estimated_cost_microusd = prepared
+            .trace
             .model
             .as_ref()
             .and_then(|model| pricing.get(model))
-            .and_then(|price| price.estimate_microusd(&trace.usage));
+            .and_then(|price| price.estimate_microusd(&prepared.trace.usage));
     }
-    Ok((trace, messages, user_id, user_name))
+    Ok(prepared)
 }
 
+pub(super) async fn stitch_and_finalize(
+    pool: &PgPool,
+    stitcher: &SessionStitcher,
+    mut prepared: PreparedTrace,
+) -> (
+    TraceRecord,
+    Vec<ParsedMessage>,
+    Option<String>,
+    Option<String>,
+    Option<StitchIndexWrite>,
+) {
+    let mut matched_raw_count = 0usize;
+    let mut stitch_write = None;
+
+    if let Some(fingerprint) = prepared.fingerprint.as_ref() {
+        let now = prepared.trace.started_at;
+        match stitcher
+            .lookup_hits(pool, &prepared.scope_hash, fingerprint, now)
+            .await
+        {
+            Ok(hits) => {
+                if !prepared.has_explicit_session {
+                    if let Some(resolution) = session_stitch::select_best_match(
+                        fingerprint,
+                        &hits,
+                        now,
+                        prepared.request_message_count,
+                    ) {
+                        prepared.trace.session_key = Some(resolution.session_key);
+                        prepared
+                            .trace
+                            .tags
+                            .retain(|tag| tag != SESSION_UNLINKED_TAG);
+                        prepared.trace.tags.push(SESSION_INFERRED_TAG.to_string());
+                        matched_raw_count = resolution.matched_raw_count;
+                    }
+                } else if let Some(expected_key) = prepared.trace.session_key.as_deref()
+                    && let Some(hit) = hits.iter().find(|h| h.session_key == expected_key)
+                {
+                    matched_raw_count = session_stitch::deepest_prefix_raw_count_for_session(
+                        fingerprint,
+                        &hits,
+                        hit.session_id,
+                        now,
+                        prepared.request_message_count,
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    trace_id = %prepared.trace.id,
+                    %error,
+                    "session stitch lookup failed; continuing without stitch match"
+                );
+            }
+        }
+
+        if !fingerprint.index_entries.is_empty() {
+            let had_error = prepared.trace.error.is_some()
+                || prepared.trace.status.is_some_and(|status| status >= 400);
+            stitch_write = Some(StitchIndexWrite {
+                scope_hash: prepared.scope_hash,
+                entries: fingerprint.index_entries.clone(),
+                had_error,
+                last_seen: prepared
+                    .trace
+                    .completed_at
+                    .unwrap_or(prepared.trace.started_at),
+            });
+        }
+    }
+
+    let (trace, messages, user_id, user_name) =
+        finalize_prepared_trace(prepared, matched_raw_count);
+    (trace, messages, user_id, user_name, stitch_write)
+}
+
+#[cfg(test)]
 pub(crate) fn build_trace(
     event: TraceEvent,
     plugins: &PluginManager,
 ) -> anyhow::Result<BuiltTrace> {
+    let prepared = build_prepared_trace(event, plugins)?;
+    Ok(finalize_prepared_trace(prepared, 0))
+}
+
+fn finalize_prepared_trace(mut prepared: PreparedTrace, matched_raw_count: usize) -> BuiltTrace {
+    let reused = if prepared.pre_populated_messages == 0 {
+        matched_raw_count
+            .min(prepared.request_message_count)
+            .min(prepared.raw_messages.len())
+    } else {
+        0
+    };
+    prepared.trace.reused_message_count = i32::try_from(reused).unwrap_or(i32::MAX);
+    let delta_messages = if reused > 0 {
+        prepared.raw_messages.split_off(reused)
+    } else {
+        prepared.raw_messages
+    };
+    let (messages, messages_truncated) = bound_session_messages(delta_messages);
+    prepared.trace.tags = bound_trace_tags(
+        prepared.trace.tags,
+        messages_truncated,
+        prepared.identity_truncated,
+    );
+    (
+        prepared.trace,
+        messages,
+        prepared.user_id,
+        prepared.user_name,
+    )
+}
+
+fn build_prepared_trace(
+    event: TraceEvent,
+    plugins: &PluginManager,
+) -> anyhow::Result<PreparedTrace> {
     let parsed = parsers::parse_trace(
         &event.original_uri,
         &event.request_body,
@@ -435,21 +625,28 @@ pub(crate) fn build_trace(
         }
     }
 
-    let explicit_session_key = session_key.or(parsed.session_key_hint);
-    if explicit_session_key.is_none() {
-        tags.push("session_unlinked".to_string());
+    let header_session_key = extract_header_session_hint(&event.plugin_request_headers)
+        .or_else(|| extract_header_session_hint(&event.request_headers));
+    let explicit_session_key = session_key
+        .or(header_session_key)
+        .or(parsed.session_key_hint);
+    let has_explicit_session = explicit_session_key.is_some();
+    if !has_explicit_session {
+        tags.push(SESSION_UNLINKED_TAG.to_string());
     }
+    let credential_scope = event
+        .credential_scope_hash
+        .as_ref()
+        .or(event.api_key_hash.as_ref())
+        .cloned()
+        .or_else(|| redaction::credential_scope_from_headers(&event.plugin_request_headers));
+    let scope_hash =
+        session_stitch::compute_scope_hash(&event.upstream_url, credential_scope.as_deref());
     // A credential identifies an account, never a conversation. Scope client
     // hints by upstream and credential to avoid merging unrelated users.
     let session_key = Some(scoped_session_key(
         &event.upstream_url,
-        event
-            .credential_scope_hash
-            .as_ref()
-            .or(event.api_key_hash.as_ref())
-            .cloned()
-            .or_else(|| redaction::credential_scope_from_headers(&event.plugin_request_headers))
-            .as_deref(),
+        credential_scope.as_deref(),
         explicit_session_key.as_deref(),
         event.id,
     ));
@@ -470,10 +667,17 @@ pub(crate) fn build_trace(
     let (session_key, user_id, user_name, identity_truncated) =
         bound_trace_identity_fields(session_key, user_id, user_name);
 
-    let mut messages = event.messages;
-    messages.extend(parsed.messages);
-    let (messages, messages_truncated) = bound_session_messages(messages);
-    let tags = bound_trace_tags(tags, messages_truncated, identity_truncated);
+    let request_kind = event.request_kind.unwrap_or(parsed.request_kind);
+    let fingerprint = session_stitch::extract_stitch_fingerprint(
+        request_kind,
+        &event.request_body,
+        &event.response_body,
+        &parsed.response,
+    );
+
+    let pre_populated_messages = event.messages.len();
+    let mut raw_messages = event.messages;
+    raw_messages.extend(parsed.messages);
     let original_uri = redaction::redact_uri_query_values(&event.original_uri);
     let upstream_url = redaction::redact_uri_query_values(&event.upstream_url);
     let incomplete_stream = parsed.response.stream_complete == Some(false)
@@ -510,7 +714,7 @@ pub(crate) fn build_trace(
             })
             .map(|error| strip_nul_bytes_owned(error).0)
             .filter(|error| !error.is_empty()),
-        request_kind: event.request_kind.unwrap_or(parsed.request_kind),
+        request_kind,
         model: event
             .model
             .or(parsed.model)
@@ -543,12 +747,54 @@ pub(crate) fn build_trace(
             metadata
         },
         tags,
+        reused_message_count: 0,
     };
 
-    Ok((trace, messages, user_id, user_name))
+    Ok(PreparedTrace {
+        trace,
+        raw_messages,
+        request_message_count: parsed.request_message_count,
+        pre_populated_messages,
+        user_id,
+        user_name,
+        scope_hash,
+        has_explicit_session,
+        identity_truncated,
+        fingerprint,
+    })
 }
 
-fn scoped_session_key(
+const SESSION_HINT_HEADERS: &[&str] = &[
+    "x-llmtrace-session-id",
+    "x-session-id",
+    "session-id",
+    "session_id",
+    "x-claude-code-session-id",
+    "thread-id",
+    "x-conversation-id",
+];
+
+pub(crate) fn extract_header_session_hint(headers: &Value) -> Option<String> {
+    let map = headers.as_object()?;
+    for candidate in SESSION_HINT_HEADERS {
+        if let Some(value) = map
+            .get(*candidate)
+            .or_else(|| {
+                map.iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(candidate))
+                    .map(|(_, value)| value)
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && *value != "<non-utf8>")
+        {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn scoped_session_key(
     upstream: &str,
     credential: Option<&str>,
     hint: Option<&str>,
@@ -1321,5 +1567,112 @@ mod tests {
                 .content
                 .is_char_boundary(bounded[0].content.len())
         );
+    }
+
+    #[test]
+    fn extract_header_session_hint_respects_priority_and_ignores_redacted_values() {
+        let headers = json!({
+            "x-conversation-id": "conv-1",
+            "thread-id": "thread-1",
+            "x-claude-code-session-id": "cc-1",
+            "session_id": "snake-1",
+            "session-id": "kebab-1",
+            "x-session-id": "x-sess-1",
+            "x-llmtrace-session-id": "llmtrace-1"
+        });
+        assert_eq!(
+            extract_header_session_hint(&headers).as_deref(),
+            Some("llmtrace-1")
+        );
+
+        let ws_headers = json!({
+            "thread-id": "ws-thread-1",
+            "session-id": "ws-sess-1"
+        });
+        assert_eq!(
+            extract_header_session_hint(&ws_headers).as_deref(),
+            Some("ws-sess-1")
+        );
+
+        let redacted_or_empty = json!({
+            "x-session-id": {"redacted": true, "length": 10},
+            "session_id": "   ",
+            "x-claude-code-session-id": "claude-ok"
+        });
+        assert_eq!(
+            extract_header_session_hint(&redacted_or_empty).as_deref(),
+            Some("claude-ok")
+        );
+    }
+
+    #[test]
+    fn build_trace_session_key_precedence_and_websocket_headers() {
+        let plugins = PluginManager::load(
+            &[],
+            &Default::default(),
+            &crate::metrics::RuntimeMetrics::default(),
+        )
+        .unwrap();
+
+        // 1. Pre-set/plugin session_key wins over header and body.
+        let mut ev1 = TraceEvent::base(Uuid::new_v4(), Utc::now());
+        ev1.upstream_url = "https://llm.example/v1/messages".into();
+        ev1.session_key = Some("plugin-sess".into());
+        ev1.plugin_request_headers = json!({"x-claude-code-session-id": "header-sess"});
+        ev1.request_body = br#"{"metadata":{"session_id":"body-sess"}}"#.to_vec();
+        let (trace1, _, _, _) = build_trace(ev1, &plugins).unwrap();
+        assert_eq!(
+            trace1.session_key.as_deref(),
+            Some(
+                scoped_session_key(
+                    "https://llm.example/v1/messages",
+                    None,
+                    Some("plugin-sess"),
+                    trace1.id
+                )
+                .as_str()
+            )
+        );
+        assert!(!trace1.tags.iter().any(|t| t == "session_unlinked"));
+
+        // 2. Header wins over body hint.
+        let mut ev2 = TraceEvent::base(Uuid::new_v4(), Utc::now());
+        ev2.upstream_url = "https://llm.example/v1/responses".into();
+        ev2.plugin_request_headers = json!({"session_id": "header-sess"});
+        ev2.request_body = br#"{"prompt_cache_key":"body-sess"}"#.to_vec();
+        let (trace2, _, _, _) = build_trace(ev2, &plugins).unwrap();
+        assert_eq!(
+            trace2.session_key.as_deref(),
+            Some(
+                scoped_session_key(
+                    "https://llm.example/v1/responses",
+                    None,
+                    Some("header-sess"),
+                    trace2.id
+                )
+                .as_str()
+            )
+        );
+        assert!(!trace2.tags.iter().any(|t| t == "session_unlinked"));
+
+        // 3. WebSocket events only populate request_headers (not plugin_request_headers).
+        let mut ev3 = TraceEvent::base(Uuid::new_v4(), Utc::now());
+        ev3.upstream_url = "wss://llm.example/v1/responses".into();
+        ev3.request_kind = Some(RequestKind::WebSocket);
+        ev3.request_headers = json!({"session-id": "codex-ws-1", "thread-id": "codex-thread-1"});
+        let (trace3, _, _, _) = build_trace(ev3, &plugins).unwrap();
+        assert_eq!(
+            trace3.session_key.as_deref(),
+            Some(
+                scoped_session_key(
+                    "wss://llm.example/v1/responses",
+                    None,
+                    Some("codex-ws-1"),
+                    trace3.id
+                )
+                .as_str()
+            )
+        );
+        assert!(!trace3.tags.iter().any(|t| t == "session_unlinked"));
     }
 }

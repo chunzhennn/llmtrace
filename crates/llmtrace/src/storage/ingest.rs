@@ -37,8 +37,10 @@ pub struct TraceRecord {
     pub content_type: Option<String>,
     pub plugin_metadata: Value,
     pub tags: Vec<String>,
+    pub reused_message_count: i32,
 }
 
+#[cfg(test)]
 pub async fn insert_trace(
     pool: &PgPool,
     archive: &ArchiveConfig,
@@ -47,9 +49,29 @@ pub async fn insert_trace(
     user_id: Option<String>,
     user_name: Option<String>,
 ) -> anyhow::Result<()> {
-    insert_trace_internal(pool, archive, trace, messages, user_id, user_name, None).await
+    insert_trace_internal(
+        pool, archive, trace, messages, user_id, user_name, None, None,
+    )
+    .await?;
+    Ok(())
 }
 
+pub(crate) async fn insert_trace_with_stitch(
+    pool: &PgPool,
+    archive: &ArchiveConfig,
+    trace: TraceRecord,
+    messages: Vec<ParsedMessage>,
+    user_id: Option<String>,
+    user_name: Option<String>,
+    stitch: Option<&crate::session_stitch::StitchIndexWrite>,
+) -> anyhow::Result<Option<(Uuid, String)>> {
+    insert_trace_internal(
+        pool, archive, trace, messages, user_id, user_name, None, stitch,
+    )
+    .await
+}
+
+#[cfg(test)]
 pub(crate) async fn insert_journaled_trace(
     pool: &PgPool,
     archive: &ArchiveConfig,
@@ -67,6 +89,32 @@ pub(crate) async fn insert_journaled_trace(
         user_id,
         user_name,
         Some(journal_id),
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn insert_journaled_trace_with_stitch(
+    pool: &PgPool,
+    archive: &ArchiveConfig,
+    trace: TraceRecord,
+    messages: Vec<ParsedMessage>,
+    user_id: Option<String>,
+    user_name: Option<String>,
+    journal_id: Uuid,
+    stitch: Option<&crate::session_stitch::StitchIndexWrite>,
+) -> anyhow::Result<Option<(Uuid, String)>> {
+    insert_trace_internal(
+        pool,
+        archive,
+        trace,
+        messages,
+        user_id,
+        user_name,
+        Some(journal_id),
+        stitch,
     )
     .await
 }
@@ -90,6 +138,7 @@ pub(crate) async fn journal_trace_persisted(
     Ok(owner.is_some())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn insert_trace_internal(
     pool: &PgPool,
     archive: &ArchiveConfig,
@@ -98,7 +147,8 @@ pub(super) async fn insert_trace_internal(
     user_id: Option<String>,
     user_name: Option<String>,
     journal_id: Option<Uuid>,
-) -> anyhow::Result<()> {
+    stitch: Option<&crate::session_stitch::StitchIndexWrite>,
+) -> anyhow::Result<Option<(Uuid, String)>> {
     // CPU work and large buffer assembly finish before taking a database
     // connection or session/rollup locks. Slow compression cannot serialize
     // other captures of the same conversation.
@@ -119,7 +169,7 @@ pub(super) async fn insert_trace_internal(
                 "trace receipt belongs to a different journal"
             );
             tx.commit().await?;
-            return Ok(());
+            return Ok(None);
         }
     }
 
@@ -147,11 +197,12 @@ pub(super) async fn insert_trace_internal(
             ttft_ms, duration_ms, bytes_in, bytes_out, request_headers, response_headers,
             request_body_compressed, response_body_compressed, request_body_bytes, response_body_bytes,
             request_body_truncated, response_body_truncated, content_type, plugin_metadata, tags,
-            ttfb_ms, input_tokens, output_tokens, cached_input_tokens, cache_creation_input_tokens, usage_complete, estimated_cost_microusd, tool_calls, tool_call_count
+            ttfb_ms, input_tokens, output_tokens, cached_input_tokens, cache_creation_input_tokens, usage_complete, estimated_cost_microusd, tool_calls, tool_call_count,
+            reused_message_count
         )
         VALUES (
             $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
-            $21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38
+            $21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39
         )
         "#,
     )
@@ -193,6 +244,7 @@ pub(super) async fn insert_trace_internal(
     .bind(trace.estimated_cost_microusd)
     .bind(serde_json::to_value(&trace.tool_calls)?)
     .bind(trace.tool_calls.len() as i64)
+    .bind(trace.reused_message_count)
     .execute(&mut *tx)
     .await?;
 
@@ -231,8 +283,13 @@ pub(super) async fn insert_trace_internal(
         .await?;
     }
 
+    if let (Some(session_id), Some(stitch_write)) = (trace.session_id, stitch) {
+        crate::session_stitch::upsert_index_entries(&mut tx, stitch_write, session_id, trace.id)
+            .await?;
+    }
+
     tx.commit().await?;
-    Ok(())
+    Ok(trace.session_id.zip(trace.session_key))
 }
 
 pub(super) async fn upsert_session(

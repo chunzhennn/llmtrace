@@ -8,6 +8,7 @@ pub struct ParsedTrace {
     pub request_kind: RequestKind,
     pub model: Option<String>,
     pub messages: Vec<ParsedMessage>,
+    pub request_message_count: usize,
     pub session_key_hint: Option<String>,
     pub response: ResponseDetails,
 }
@@ -40,6 +41,7 @@ pub fn parse_trace(uri: &str, request_body: &[u8], response_body: &[u8]) -> Pars
     if let Some(value) = request_json.as_ref() {
         collect_request_messages(&mut messages, request_kind, value);
     }
+    let request_message_count = messages.len();
     if let Some(value) = response_json.as_ref() {
         collect_response_messages(&mut messages, value);
     } else if !response.text.is_empty() {
@@ -57,25 +59,68 @@ pub fn parse_trace(uri: &str, request_body: &[u8], response_body: &[u8]) -> Pars
         });
     }
 
-    let session_key_hint = request_json
-        .as_ref()
-        .and_then(|value| {
-            value
-                .pointer("/metadata/session_id")
-                .or_else(|| value.pointer("/metadata/conversation_id"))
-                .or_else(|| value.pointer("/conversation/id"))
-                .or_else(|| value.get("conversation"))
-        })
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let session_key_hint = request_json.as_ref().and_then(extract_session_key_hint);
 
     ParsedTrace {
         request_kind,
         model,
         messages,
+        request_message_count,
         session_key_hint,
         response,
     }
+}
+
+pub(crate) fn extract_session_key_hint(value: &Value) -> Option<String> {
+    let direct = [
+        "/metadata/session_id",
+        "/metadata/conversation_id",
+        "/conversation/id",
+        "/conversation",
+        "/prompt_cache_key",
+        "/session_id",
+        "/conversation_id",
+        "/thread_id",
+    ]
+    .into_iter()
+    .find_map(|pointer| {
+        value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|hint| !hint.is_empty())
+            .map(str::to_string)
+    });
+    if direct.is_some() {
+        return direct;
+    }
+
+    value
+        .pointer("/metadata/user_id")
+        .and_then(Value::as_str)
+        .and_then(extract_claude_code_session_id)
+}
+
+fn extract_claude_code_session_id(user_id: &str) -> Option<String> {
+    let trimmed = user_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{')
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        && let Some(session_id) = parsed
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    {
+        return Some(session_id.to_string());
+    }
+    trimmed
+        .rsplit_once("_session_")
+        .map(|(_, suffix)| suffix.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 fn classify(uri: &str, request_json: Option<&Value>) -> RequestKind {
@@ -274,7 +319,7 @@ fn responses_input_messages(input: &Value) -> Vec<ParsedMessage> {
     messages
 }
 
-fn stringify_content(value: Option<&Value>) -> Option<String> {
+pub(crate) fn stringify_content(value: Option<&Value>) -> Option<String> {
     match value? {
         Value::Null => None,
         Value::String(text) => Some(text.clone()),
@@ -439,6 +484,52 @@ mod tests {
         assert_eq!(
             messages(&parsed),
             vec![("user".to_string(), "describe this".to_string())]
+        );
+    }
+
+    #[test]
+    fn extracts_session_hint_from_claude_code_metadata_user_id_json_and_legacy_suffix() {
+        let json_req = br#"{"model":"claude-sonnet-4","max_tokens":16,"metadata":{"user_id":"{\"device_id\":\"dev-1\",\"account_uuid\":\"acc-1\",\"session_id\":\"cc-sess-123\"}"},"messages":[{"role":"user","content":"hi"}]}"#;
+        let parsed = parse_trace("/v1/messages", json_req, b"{}");
+        assert_eq!(parsed.session_key_hint.as_deref(), Some("cc-sess-123"));
+
+        let legacy_req = br#"{"model":"claude-sonnet-4","max_tokens":16,"metadata":{"user_id":"user_abc_account_def_session_legacy-456"},"messages":[{"role":"user","content":"hi"}]}"#;
+        let parsed_legacy = parse_trace("/v1/messages", legacy_req, b"{}");
+        assert_eq!(
+            parsed_legacy.session_key_hint.as_deref(),
+            Some("legacy-456")
+        );
+
+        let plain_user_req = br#"{"model":"claude-sonnet-4","max_tokens":16,"metadata":{"user_id":"plain-user-id"},"messages":[{"role":"user","content":"hi"}]}"#;
+        let parsed_plain = parse_trace("/v1/messages", plain_user_req, b"{}");
+        assert_eq!(parsed_plain.session_key_hint, None);
+    }
+
+    #[test]
+    fn extracts_session_hint_from_prompt_cache_key_and_top_level_fields() {
+        let prompt_cache_req =
+            br#"{"model":"deepseek-v3","prompt_cache_key":"cache-sess-1","input":"hi"}"#;
+        assert_eq!(
+            parse_trace("/v1/responses", prompt_cache_req, b"{}")
+                .session_key_hint
+                .as_deref(),
+            Some("cache-sess-1")
+        );
+
+        let top_level_req = br#"{"model":"gpt-4o","thread_id":"thread-9","messages":[]}"#;
+        assert_eq!(
+            parse_trace("/v1/chat/completions", top_level_req, b"{}")
+                .session_key_hint
+                .as_deref(),
+            Some("thread-9")
+        );
+
+        let priority_req = br#"{"metadata":{"session_id":"meta-1"},"prompt_cache_key":"cache-2","thread_id":"thread-3"}"#;
+        assert_eq!(
+            parse_trace("/v1/responses", priority_req, b"{}")
+                .session_key_hint
+                .as_deref(),
+            Some("meta-1")
         );
     }
 }

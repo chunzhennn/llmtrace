@@ -65,6 +65,8 @@ filesystem_root = "spool/archive"
 segment_uncompressed_bytes = 33554432
 # Fast zstd compression; level 1 favors throughput for stream audit capture.
 compression_level = 1
+# Compact quiet sessions' small per-request segments into Zstd-LDM multi-record segments.
+compact_sessions = true
 
 [storage]
 postgres_url = "postgres://postgres:postgres@localhost:5432/llmtrace"

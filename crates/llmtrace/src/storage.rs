@@ -23,6 +23,7 @@ use crate::types::{ParsedMessage, RequestKind};
 mod analytics;
 mod archive;
 mod audit;
+mod backfill;
 mod bodies;
 mod ingest;
 mod models;
@@ -42,8 +43,15 @@ pub use archive::decompress_with_limit;
 pub use audit::{
     audit_summary, list_audit_events, list_ui_sessions, record_ui_audit_event, revoke_ui_session,
 };
-pub use ingest::{TraceRecord, insert_trace};
-pub(crate) use ingest::{insert_journaled_trace, journal_trace_persisted};
+pub use backfill::backfill_sessions;
+pub use ingest::TraceRecord;
+#[cfg(test)]
+pub(crate) use ingest::insert_journaled_trace;
+#[cfg(test)]
+pub use ingest::insert_trace;
+pub(crate) use ingest::{
+    insert_journaled_trace_with_stitch, insert_trace_with_stitch, journal_trace_persisted,
+};
 pub use query::{
     StructuredQuery, StructuredQueryError, run_structured_query, structured_query_schema,
 };
