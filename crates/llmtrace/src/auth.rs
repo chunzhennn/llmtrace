@@ -231,13 +231,17 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     response
 }
 
+fn me_payload(user: &MeResponse) -> Value {
+    json!({
+        "authenticated": true,
+        "user": user,
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+}
+
 async fn me(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match current_user(&state, &headers).await {
-        Ok(Some(user)) => Json(json!({
-            "authenticated": true,
-            "user": user
-        }))
-        .into_response(),
+        Ok(Some(user)) => Json(me_payload(&user)).into_response(),
         Ok(None) => (
             StatusCode::UNAUTHORIZED,
             Json(json!({"authenticated": false})),
@@ -1676,6 +1680,20 @@ mod tests {
         assert_eq!(cookies[1].name_value(), (SESSION_COOKIE, "session-123"));
         assert_eq!(cookies[2].name_value(), (OAUTH_STATE_COOKIE, ""));
         assert_eq!(cookies[2].max_age().unwrap().whole_seconds(), 0);
+    }
+
+    #[test]
+    fn me_payload_includes_package_version() {
+        let user = MeResponse {
+            user_id: "admin".to_string(),
+            display_name: "Admin".to_string(),
+            login_method: LoginMethod::Local,
+        };
+        let payload = me_payload(&user);
+
+        assert_eq!(payload["authenticated"], true);
+        assert_eq!(payload["user"]["user_id"], "admin");
+        assert_eq!(payload["version"], env!("CARGO_PKG_VERSION"));
     }
 
     fn headers_with(name: axum::http::HeaderName, value: &str) -> HeaderMap {

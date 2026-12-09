@@ -144,6 +144,14 @@
 				<ActivityIcon size={18} />
 			</div>
 			<span class="font-semibold">llmtrace</span>
+			{#if auth.version}
+				<span
+					class="text-fg-muted rounded px-1.5 py-0.5 font-mono text-[0.7rem] leading-none"
+					style="background-color: color-mix(in srgb, var(--color-fg-muted) 12%, transparent);"
+				>
+					v{auth.version}
+				</span>
+			{/if}
 			<button type="button" class="btn ml-auto !p-2 md:hidden" aria-label="Close menu" onclick={() => closeMenu()}>
 				<XIcon size={18} />
 			</button>
@@ -202,7 +210,17 @@
 				<MenuIcon size={18} />
 			</button>
 
-			<div class="flex-1"><span class="text-sm font-semibold md:hidden">llmtrace</span></div>
+			<div class="flex flex-1 items-center gap-2">
+				<span class="text-sm font-semibold md:hidden">llmtrace</span>
+				{#if auth.version}
+					<span
+						class="text-fg-muted rounded px-1.5 py-0.5 font-mono text-[0.65rem] leading-none md:hidden"
+						style="background-color: color-mix(in srgb, var(--color-fg-muted) 12%, transparent);"
+					>
+						v{auth.version}
+					</span>
+				{/if}
+			</div>
 
 			<button
 				type="button"

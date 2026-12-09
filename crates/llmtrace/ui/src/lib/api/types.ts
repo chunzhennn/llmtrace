@@ -37,6 +37,7 @@ export interface MeUser {
 export interface MeResponse {
 	authenticated: boolean;
 	user?: MeUser;
+	version?: string;
 }
 
 export interface LoginMethods {
